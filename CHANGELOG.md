@@ -26,9 +26,24 @@ Unreleased
   strategy finds no public IPv4 address in time. An exhaustive `switch` over `PublicIPError`, or
   code that builds `allMethodsFailed`, no longer compiles.
 - **`STUNPublicIP` is no longer public.** No public API returned or took it, in 0.18 either.
+- **`TracerouteError` adds `deadlineExceeded(phase:)`** (decision 6). A classified trace throws it
+  when its overall deadline passes before its probes start. An exhaustive `switch` over
+  `TracerouteError` must handle it; `MigratingTo019.md` has the edit, and
+  `api-breakage-allowlist.txt` lists it.
 
 ### New public API
 
+- **`SwiftFTRConfig.overallTimeout`** (`TimeInterval?`, default `nil`; decision 4): the most a
+  `traceClassified` call spends. `nil` uses `SwiftFTRConfig.defaultOverallTimeout`, a
+  conservative sum of the configuration's phase budgets plus one second (39.75 s with every
+  default, 29.75 s with `noReverseDNS`, 33.75 s with public-IP discovery disabled); `.infinity`
+  sets no overall limit; zero, a negative value, NaN or more than Int32.max seconds throws
+  `invalidConfiguration` before anything is sent. It comes as a further initializer, so existing
+  calls and stated function types keep their meaning. **`ClassifiedTrace.deadlineExceededPhase`**
+  (`TracePhase?`) names the phase the deadline cut short; **`TracePhase`** is an open, string-coded
+  type (`resolution`, `hopReverseDNS`, `publicIP`, `endpointReverseDNS`, `classification`), so a
+  phase a later version adds decodes rather than failing the trace. JSON without the field decodes
+  as `nil`, and a complete trace does not encode it.
 - **`SwiftFTRConfig.resolutionTimeout`** (default `SwiftFTRConfig.defaultResolutionTimeout`,
   20 s; decision 7): how long `trace`, `traceClassified`, `traceStream`, `ping` and
   `discoverPaths` wait for their destination to resolve. It must be finite and in (0, Int32.max]
@@ -54,6 +69,22 @@ Unreleased
 
 ### Behavior changes
 
+- **A classified trace has an overall deadline** (decisions 4 and 5). Probing is never cut: if
+  the deadline has passed when the probes would start, the call throws
+  `TracerouteError.deadlineExceeded(phase: .resolution)`; once they start, they run their whole
+  window. After that, each enrichment wait (reverse DNS, the public-IP question, the ASN lookup)
+  ends at the deadline, keeps what it already had, and the trace is returned with
+  `deadlineExceededPhase` set; nothing new is asked once the deadline has passed, but a configured,
+  seeded or cached address, cached hostnames and ASN data already held are still used. With the
+  default total a phase that keeps to its own budget never meets the deadline; the one change a
+  healthy caller can see is that **a caller's own `ASNResolver` passed to `traceClassified` that
+  has not answered by the deadline is abandoned**, and the trace returns without its data (0.18
+  waited for it however long it took). It is still given 1.5 s as its `timeout` and is not cut
+  there. A cancellation, the caller's or the tracer's, now outranks any other outcome of a
+  classified trace, a failure or the deadline included.
+- **The library's public-IP resolver in a trace ends at the trace's own instant**, passed down
+  unchanged, instead of a duration converted back to a deadline after a suspension. A caller's
+  resolver is not invoked at all once its request's deadline has passed.
 - **`discoverPaths` resolves its target once, before its public-IP question,** and every flow
   probes that one address, keeping the caller's name as its destination. A round-robin name could
   give flows different addresses before. A name that does not resolve now fails the run before

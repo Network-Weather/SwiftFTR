@@ -794,3 +794,71 @@ that address to every flow. In 0.18 each flow resolved the name for itself.
 **What to change.** Nothing, unless code relied on flows reaching different addresses of a
 rotating name: run `discoverPaths` once per address instead, passing each as a literal.
 
+## TracerouteError adds deadlineExceeded
+
+**What changed.** ``TracerouteError`` has a new case, ``TracerouteError/deadlineExceeded(phase:)``,
+which ``SwiftFTR/traceClassified(to:vpnContext:resolver:)`` throws when its overall deadline
+(``SwiftFTRConfig/overallTimeout``) passes before its probes start. In 0.19 that is the only
+phase it is thrown with: ``TracePhase/resolution``.
+
+**What a caller sees.** A `switch` over `TracerouteError` without a `default` no longer compiles.
+
+**What to change.** Handle the case:
+
+```swift
+// Before
+switch error {
+case .cancelled: return
+// ... every other case
+}
+
+// After
+switch error {
+case .cancelled: return
+case .deadlineExceeded(let phase): log("ran out of time in \(phase)")
+// ... every other case
+}
+```
+
+## A classified trace has an overall deadline
+
+**What changed.** `traceClassified` takes one deadline when it starts:
+``SwiftFTRConfig/overallTimeout``, or by default ``SwiftFTRConfig/defaultOverallTimeout``, the
+sum of the configuration's phase budgets plus one second (39.75 s with every default). Probing is
+never cut: if the deadline has passed when the probes would start, the call throws
+``TracerouteError/deadlineExceeded(phase:)``; once they start, they run their whole `maxWaitMs`
+window. After that, reverse DNS, the public-IP question and the ASN lookup each stop waiting at
+the deadline, keep what they already had, and the trace is returned with
+``ClassifiedTrace/deadlineExceededPhase`` naming the phase that ran out. Nothing new is asked once
+the deadline has passed; a configured, seeded or cached address, cached hostnames and ASN data
+already held are still used.
+
+**What a caller sees.**
+
+- With the default total, a trace whose phases keep to their own budgets is unchanged, and
+  `deadlineExceededPhase` is `nil` (absent from its JSON).
+- An `ASNResolver` you pass to `traceClassified` that has not answered by the deadline is
+  abandoned: the trace returns without its ASN data, `deadlineExceededPhase` is
+  ``TracePhase/classification``. In 0.18 the call waited for it however long it took. It still
+  receives 1.5 s as its `timeout` and is not cut there.
+- A trace suspended across the deadline between resolving and probing (a long process stall)
+  throws `deadlineExceeded(phase: .resolution)` instead of probing late.
+- A cancellation, yours or the tracer's, is reported even when the trace also failed or ran out of
+  time.
+- A reader built against 0.18 ignores `deadlineExceededPhase`, so it cannot tell a cut trace from a
+  complete one.
+
+**What to change.** Nothing, unless your `ASNResolver` can legitimately take longer than the
+default total: set `overallTimeout` to a larger value, or to `.infinity` for no overall limit
+(each phase keeps its own budget). To act on a cut trace, read `deadlineExceededPhase`:
+
+```swift
+// Before
+let trace = try await tracer.traceClassified(to: host)
+
+// After
+let trace = try await tracer.traceClassified(to: host)
+if let phase = trace.deadlineExceededPhase {
+  log("enrichment cut short in \(phase)")
+}
+```

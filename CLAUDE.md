@@ -61,6 +61,7 @@ SwiftFTR is a fast, parallel traceroute library for macOS using ICMP datagram so
 - Manages active traces via `TraceHandle` for cancellation support
 - Public APIs: `trace()`, `traceClassified()`, `traceStream()`, `ping()`, `discoverPaths()`, plus probe APIs
 - `networkChanged()` cancels active traces and clears the public-IP and rDNS caches (not the ASN cache); finer controls: `cancelActiveTraces()`, `invalidatePublicIP()`, `invalidateNetworkScopedRDNS()`, `seedPublicIP(_:source:)`
+- `traceClassified` has one overall deadline (`SwiftFTRConfig.overallTimeout`, default `defaultOverallTimeout`), a `TraceDeadline` on `DiscoveryClock` (`TraceDeadline.swift`) taken on entry. Probing is never cut: past the deadline at the handoff it throws `deadlineExceeded(phase: .resolution)`; afterwards each enrichment wait is either handed the instant (resolution, `RDNSCache.batchLookup(_:until:)`, built-in ASN resolvers, the library's public-IP resolver) or raced against it (`raceDeadline`, `askWithinDeadline`: a caller's resolvers), never both, and `ClassifiedTrace.deadlineExceededPhase` names the first phase cut
 
 **ICMP Module** (`Sources/SwiftFTR/ICMP.swift`)
 - `SOCK_DGRAM` + `IPPROTO_ICMP` socket (no root required on macOS)
