@@ -276,8 +276,8 @@ Unreleased
 
 ### Tooling
 
-- **CI runs the offline tests in a sandbox that allows only loopback.** `scripts/offline-test.sh`
-  runs the offline selection under `scripts/offline.sb`, which kills the test process on any
+- **CI runs the offline tests in a sandbox that allows only loopback.** `Scripts/offline-test.sh`
+  runs the offline selection under `Scripts/offline.sb`, which kills the test process on any
   other outbound traffic, so a test that reaches the network fails the run even if it would not
   have noticed. Two STUN fallback tests that still ran live with only `SKIP_NETWORK_TESTS=1` set
   now skip (#200). Lookups the system DNS daemon makes for the process are not covered.
