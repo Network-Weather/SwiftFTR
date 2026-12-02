@@ -287,10 +287,11 @@ struct DeadlineTraceTests {
     let armed = FaultCounter()
     let request = PublicIPRequest(
       family: .v4, interface: nil, sourceIP: nil, deadline: .now - .seconds(1))
-    let answer = try await TestSeams.$armPublicIPDeadline.withValue({ _, _ in
+    let arm: TestSeams.ArmPublicIPDeadline = { _, _ in
       armed.increment()
       return {}
-    }) {
+    }
+    let answer = try await TestSeams.$armPublicIPDeadline.withValue(arm) {
       try await askWithinDeadline(resolver, request)
     }
     #expect(answer == nil)
