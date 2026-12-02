@@ -422,9 +422,11 @@ struct DeadlineTraceTests {
     #expect(result.cut)
   }
 
-  @Test("An AS number whose name the deadline cut off is kept, and names classification")
-  func numberOnlyAnswerIsACut() async throws {
-    let fixture = try CymruTXTFixture(answersOrigin: true, name: .silent)
+  @Test(
+    "A Team Cymru query the deadline cut off names classification; a number already learned is kept",
+    arguments: [true, false])
+  func cymruQueryCutIsACut(originAnswers: Bool) async throws {
+    let fixture = try CymruTXTFixture(answersOrigin: originAnswers, name: .silent)
     defer { fixture.stop() }
     let clock = ManualClock()
     // Inside the 1.5 s classification budget, so the overall deadline is the one that binds.
@@ -439,12 +441,20 @@ struct DeadlineTraceTests {
         }
       }
     }
-    // The origin has been answered and the name's query has reached the server.
-    #expect(await eventually(within: Self.watchdog) { fixture.nameQueries.value > 0 })
+    // The silent query (the name's, once the origin is answered; else the origin's) has reached
+    // the server.
+    #expect(
+      await eventually(within: Self.watchdog) {
+        (originAnswers ? fixture.nameQueries.value : fixture.originQueries.value) > 0
+      })
     clock.jump(by: 2)
     let (result, _) = try await measure(within: Self.watchdog) { try await lookup.value }
-    #expect(result.answers?[address]?.asn == CymruTXTFixture.asn)
-    #expect(result.answers?[address]?.name == "")
+    if originAnswers {
+      #expect(result.answers?[address]?.asn == CymruTXTFixture.asn)
+      #expect(result.answers?[address]?.name == "")
+    } else {
+      #expect(result.answers?[address] == nil)
+    }
     #expect(result.cut)
   }
 
@@ -472,6 +482,47 @@ struct DeadlineTraceTests {
     }
     #expect(result.answers?[address] == nil)
     #expect(!result.cut)
+  }
+
+  enum BuiltIn: String, CaseIterable, Sendable { case cachingFlight, databaseLoad }
+
+  @Test(
+    "Past the deadline a built-in resolver starts nothing, and that is a cut",
+    arguments: BuiltIn.allCases)
+  func builtInNotStartedIsACut(_ builtIn: BuiltIn) async throws {
+    let clock = ManualClock()
+    let discovery = DiscoveryClock(now: clock.now, slice: 0.01)
+    let deadline = TraceDeadline(instant: clock.now() - 1, clock: discovery)
+    let address = uniqueASNTestAddress()
+    let base = ScriptedASN([address: ASNInfo(asn: 64505, name: "Never")])
+    let store = LocalASNDatabaseStore()
+    let resolver: ASNResolver =
+      builtIn == .cachingFlight
+      ? CachingASNResolver(base: base) : LocalASNResolver(source: .embedded, store: store)
+    let result = try await TestSeams.$monotonicClock.withValue(clock.now) {
+      try await SwiftFTR.asnAnswers([address], resolver: resolver, deadline: deadline)
+    }
+    #expect(result.answers?[address] == nil && result.cut)
+    let loads = await store.loadCount
+    #expect(base.calls.value == 0 && loads == 0)
+  }
+
+  @Test(
+    "Past the deadline, an address held off anyway is not a reverse-DNS cut; one that would be asked is"
+  )
+  func heldOffAddressIsNotACut() async throws {
+    let (held, fresh) = ("192.0.2.10", "192.0.2.11")
+    let cache = RDNSCache(lookupDeadline: 60) { _, _ in .timedOut }
+    // Asked once and unanswered: held off for ten minutes.
+    #expect(await cache.lookup(held) == nil)
+    #expect(await cache.holdoffCount == 1)
+    let clock = ManualClock()
+    let passed = TraceDeadline(
+      instant: clock.now() - 1, clock: DiscoveryClock(now: clock.now, slice: 0.01))
+    let heldResult = await cache.batchLookup([held], until: passed)
+    #expect(heldResult.names.isEmpty && !heldResult.cut)
+    let freshResult = await cache.batchLookup([fresh], until: passed)
+    #expect(freshResult.names.isEmpty && freshResult.cut)
   }
 
   enum CallerASN: String, CaseIterable, Sendable {
