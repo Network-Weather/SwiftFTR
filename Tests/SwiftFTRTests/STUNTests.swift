@@ -379,7 +379,9 @@ struct STUNTests {
 
   @Test(
     "STUN fallback tries multiple servers",
-    .enabled(if: ProcessInfo.processInfo.environment["PTR_SKIP_STUN"] == nil)
+    .enabled(
+      if: ProcessInfo.processInfo.environment["PTR_SKIP_STUN"] == nil
+        && !ProcessInfo.processInfo.environment.keys.contains("SKIP_NETWORK_TESTS"))
   )
   func testSTUNFallback() async throws {
     // Should succeed using any of the fallback servers
@@ -391,7 +393,9 @@ struct STUNTests {
 
   @Test(
     "STUN fallback with logging",
-    .enabled(if: ProcessInfo.processInfo.environment["PTR_SKIP_STUN"] == nil)
+    .enabled(
+      if: ProcessInfo.processInfo.environment["PTR_SKIP_STUN"] == nil
+        && !ProcessInfo.processInfo.environment.keys.contains("SKIP_NETWORK_TESTS"))
   )
   func testSTUNFallbackWithLogging() async throws {
     let result = try await stunGetPublicIPWithFallback(
