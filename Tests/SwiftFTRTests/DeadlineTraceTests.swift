@@ -156,8 +156,8 @@ struct DeadlineTraceTests {
   // MARK: Resolution and the handoff to probing
 
   @Test(
-    "A deadline that ends resolution throws, naming it, while the lookup still runs",
-    arguments: [10.0, 20.0])
+    "A deadline that ends resolution throws, naming it; resolution's own 20 s cap stays its own",
+    arguments: [10.0, 20.0, 30.0])
   func resolutionCut(total: TimeInterval) async throws {
     let clock = ManualClock()
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
@@ -174,17 +174,16 @@ struct DeadlineTraceTests {
         return resolved
       })
     #expect(await eventually(within: Self.watchdog) { entered.value == 1 })
-    clock.jump(by: total + 1)
+    clock.jump(by: min(total, 20) + 1)
     let result = try await Self.finish(trace)
-    #expect(Self.thrownPhase(result) == .resolution)
+    #expect(Self.thrownPhase(result) == (total > 20 ? nil : .resolution))
     #expect(network.socketsOpened == 0)
   }
 
   @Test("No probe starts once the deadline has passed; a burst already started is never cut")
   func probingNeverCut() async throws {
-    // Passed at the handoff: nothing is opened or sent. The destination is a literal the library
-    // answers itself, so resolution waits on nothing; the clock is read once for the deadline and
-    // once for resolution's cutoff, and has moved past the deadline by the handoff's read.
+    // Passed at the handoff: nothing is opened or sent. A literal resolves without waiting; the
+    // clock passes the deadline at read 2 (resolution's cutoff), before the handoff's read.
     let clock = ManualClock()
     clock.jump(by: 31, atRead: 2)
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
@@ -195,8 +194,7 @@ struct DeadlineTraceTests {
     #expect(Self.thrownPhase(late) == .resolution)
     #expect(network.socketsOpened == 0 && network.probes.value == 0)
 
-    // Passed during the burst: every probe is sent, the window runs, and the hops are those of a
-    // trace with no deadline.
+    // Passed during the burst: every probe is sent, and the hops are a no-deadline trace's.
     let reference = try await Self.finish(
       Self.start(Self.tracer(Self.config(total: .infinity)), on: network, clock: clock.now)
     ).get()
@@ -472,8 +470,7 @@ struct DeadlineTraceTests {
     let fixture = try CymruTXTFixture(answersOrigin: false, name: .silent)
     defer { fixture.stop() }
     let clock = ManualClock()
-    // The caller's deadline binds (inside the 1.5 s classification budget) and lies past the
-    // flight's own 0.2 s budget.
+    // Binds (inside the 1.5 s classification budget), and lies past the flight's own 0.2 s.
     let deadline = TraceDeadline(
       instant: clock.now() + 1, clock: DiscoveryClock(now: clock.now, slice: 0.01))
     let hybrid = HybridASNResolver(
@@ -496,7 +493,7 @@ struct DeadlineTraceTests {
     #expect(!result.cut)
   }
 
-  enum BuiltIn: String, CaseIterable, Sendable { case cachingFlight, databaseLoad }
+  enum BuiltIn: String, CaseIterable, Sendable { case cachingFlight, databaseLoad, teamCymru }
 
   @Test(
     "Past the deadline a built-in resolver starts nothing, and that is a cut",
@@ -509,8 +506,11 @@ struct DeadlineTraceTests {
     let base = ScriptedASN([address: ASNInfo(asn: 64505, name: "Never")])
     let store = LocalASNDatabaseStore()
     let resolver: ASNResolver =
-      builtIn == .cachingFlight
-      ? CachingASNResolver(base: base) : LocalASNResolver(source: .embedded, store: store)
+      switch builtIn {
+      case .cachingFlight: CachingASNResolver(base: base)
+      case .databaseLoad: LocalASNResolver(source: .embedded, store: store)
+      case .teamCymru: CymruDNSResolver(servers: ["127.0.0.1"])
+      }
     let result = try await TestSeams.$monotonicClock.withValue(clock.now) {
       try await SwiftFTR.asnAnswers([address], resolver: resolver, deadline: deadline)
     }
