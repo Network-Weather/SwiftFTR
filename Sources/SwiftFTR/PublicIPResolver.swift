@@ -183,6 +183,12 @@ func askWithinDeadline(_ resolver: any PublicIPResolver, _ request: PublicIPRequ
     try await withCheckedThrowingContinuation { continuation in
       race.attach(continuation)
       let ask = Task {
+        // Checked again here, as the resolver is about to be invoked: the task may run after the
+        // deadline, or after the race was decided.
+        guard !Task.isCancelled, ContinuousClock.now < deadline else {
+          race.commit(.wake)
+          return
+        }
         do {
           race.commit(.answer(.success(try await resolver.publicIP(for: request))))
         } catch {

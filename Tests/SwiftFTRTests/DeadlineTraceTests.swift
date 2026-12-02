@@ -324,6 +324,53 @@ struct DeadlineTraceTests {
     #expect(ptr.count(publicAddress) == 1)
   }
 
+  @Test("A public-IP question the deadline kept from being asked names the question")
+  func publicIPSkippedAfterProbing() async throws {
+    let clock = ManualClock()
+    let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
+    defer { network.stop() }
+    let resolver = ScriptedPublicIPResolver(.answer(PublicIPResolverTests.observation("9.9.9.9")))
+    let moved = Locked(false)
+    let connecting = network.connectingSend
+    // The deadline passes as the burst starts; probing runs on, then nothing is known and the
+    // question would have been asked.
+    let result = try await Self.finish(
+      Self.start(
+        Self.tracer(
+          Self.config(total: 30, noReverseDNS: true, publicIPResolver: .custom(resolver))),
+        on: network, clock: clock.now,
+        send: { fd, bytes, destination, length in
+          if !moved.mutate({ was in
+            defer { was = true }
+            return was
+          }) {
+            clock.jump(by: 31)
+          }
+          return connecting(fd, bytes, destination, length)
+        }, host: "127.0.0.1")
+    ).get()
+    #expect(result.deadlineExceededPhase == .publicIP && result.publicIP == nil)
+    #expect(resolver.asked.value == 0)
+  }
+
+  @Test("Work whose task starts after the deadline is never invoked")
+  func expiryCheckedInTheTask() async throws {
+    let clock = ManualClock()
+    // The first read (the check before the task) sees time left; the second, in the task, does not.
+    clock.jump(by: 31, atRead: 2)
+    let deadline = TraceDeadline(
+      instant: 1_030, clock: DiscoveryClock(now: clock.now, slice: 0.01))
+    let invoked = FaultCounter()
+    let neverWake: ArmDeadlineWake = { _ in {} }
+    let outcome = try await raceDeadline(until: deadline, arm: neverWake) {
+      invoked.increment()
+      return 7
+    }
+    var expired = false
+    if case .expired = outcome { expired = true }
+    #expect(expired && invoked.value == 0)
+  }
+
   // MARK: Classification
 
   @Test("A built-in ASN resolver cut by the deadline keeps the answers it already had")
@@ -347,6 +394,32 @@ struct DeadlineTraceTests {
     clock.jump(by: 2)
     let (result, _) = try await measure(within: Self.watchdog) { try await answers.value }
     #expect(result.answers?[known]?.asn == 64501 && result.answers?[held] == nil)
+    #expect(result.cut)
+  }
+
+  @Test("An AS number whose name the deadline cut off is kept, and names classification")
+  func numberOnlyAnswerIsACut() async throws {
+    let fixture = try CymruTXTFixture(answersOrigin: true, name: .silent)
+    defer { fixture.stop() }
+    let clock = ManualClock()
+    // Inside the 1.5 s classification budget, so the overall deadline is the one that binds.
+    let deadline = TraceDeadline(
+      instant: clock.now() + 1, clock: DiscoveryClock(now: clock.now, slice: 0.01))
+    let address = fixture.address
+    let lookup = Task {
+      try await fixture.bind(MovableClock()) {
+        try await TestSeams.$monotonicClock.withValue(clock.now) {
+          try await SwiftFTR.asnAnswers(
+            [address], resolver: CymruDNSResolver(servers: ["127.0.0.1"]), deadline: deadline)
+        }
+      }
+    }
+    // The origin has been answered and the name's query has reached the server.
+    #expect(await eventually(within: Self.watchdog) { fixture.nameQueries.value > 0 })
+    clock.jump(by: 2)
+    let (result, _) = try await measure(within: Self.watchdog) { try await lookup.value }
+    #expect(result.answers?[address]?.asn == CymruTXTFixture.asn)
+    #expect(result.answers?[address]?.name == "")
     #expect(result.cut)
   }
 

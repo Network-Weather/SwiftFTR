@@ -1407,8 +1407,13 @@ public actor SwiftFTR {
       let cutoff = deadline.cutoff(cap: timeout)
       let answers = try? await builtIn.resolve(
         addresses, timeout: timeout, deadline: cutoff.instant, publish: { _ in })
-      let complete = addresses.allSatisfy { answers?[$0] != nil }
-      return (answers, cutoff.overallBinds && !complete && deadline.hasPassed)
+      // A number-only answer (its AS name still pending) is complete only if the deadline did
+      // not end the name's lookup.
+      let passed = deadline.hasPassed
+      let complete =
+        addresses.allSatisfy { answers?[$0] != nil }
+        && (!passed || addresses.allSatisfy { answers?[$0]?.name.isEmpty == false })
+      return (answers, cutoff.overallBinds && !complete && passed)
     }
     let outcome = try await raceDeadline(until: deadline) {
       try? await resolver.resolve(ipv4Addrs: addresses, timeout: timeout)
@@ -1572,12 +1577,18 @@ public actor SwiftFTR {
       return (try await publicIPObservation(for: family, handle: handle), false)
     }
     if deadline.hasPassed {
-      return (configuredPublicIP(for: family) ?? publicIPCache[family], false)
+      // Nothing is asked; with nothing known, a question that would have been asked is cut.
+      let known = configuredPublicIP(for: family) ?? publicIPCache[family]
+      var wouldAsk = known == nil && publicIPRequest(for: family) != nil
+      if case .disabled = config.publicIPResolver { wouldAsk = false }
+      return (known, wouldAsk)
     }
     let cutoff = deadline.cutoff(cap: config.publicIPDiscoveryTimeoutForOperation)
-    // Read on the deadline's clock first, so the continuous-clock instant is never earlier.
+    // The continuous clock is read first, as `DiscoveryClock.sleep(until:)` reads it, so a pause
+    // between the two reads shortens the request's budget and can never lengthen it.
+    let anchor = ContinuousClock.now
     let remaining = cutoff.instant - deadline.clock.now()
-    let requestDeadline = ContinuousClock.now + .seconds(max(0, min(remaining, 1e9)))
+    let requestDeadline = anchor + .seconds(max(0, min(remaining, 1e9)))
     let strategy = config.publicIPResolver
     let asked = OSAllocatedUnfairLock(initialState: false)
     let observation = try await effectivePublicIP(for: family, requestDeadline: requestDeadline) {
@@ -1588,7 +1599,9 @@ public actor SwiftFTR {
       return try? outcome.get()
     }
     let cut = asked.withLock { $0 } && observation == nil && cutoff.overallBinds
-    return (observation, cut && deadline.hasPassed)
+    // The question ended at the instant on its own clock, or at `requestDeadline`, which the
+    // anchoring above can put a moment before it.
+    return (observation, cut && (deadline.hasPassed || ContinuousClock.now >= requestDeadline))
   }
 
   /// `request` put to `strategy`, inside `handle`'s cancellation. Only a cancellation is thrown;

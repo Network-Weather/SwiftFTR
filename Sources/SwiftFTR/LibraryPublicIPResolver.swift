@@ -21,10 +21,13 @@ struct LibraryPublicIPResolver: PublicIPResolver {
   let enableLogging: Bool
 
   func publicIP(for request: PublicIPRequest) async throws -> PublicIPObservation? {
-    try await publicIPDiscovery(
+    // The deadline clock is read before the time left, so a pause between them shortens the
+    // budget rather than lengthening it.
+    let start = DiscoveryClock.current.now()
+    return try await publicIPDiscovery(
       family: request.family, stunTimeout: stunTimeout, interface: request.interface,
       sourceIP: request.sourceIP, enableLogging: enableLogging,
-      budget: secondsUntil(request.deadline), requirePublic: true)
+      until: start + secondsUntil(request.deadline), requirePublic: true)
   }
 
   /// ``publicIP(for:)`` ended at `deadline`, an instant on `DiscoveryClock.current`, rather than
