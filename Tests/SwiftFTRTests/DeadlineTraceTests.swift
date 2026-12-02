@@ -3,8 +3,7 @@ import Testing
 
 @testable import SwiftFTR
 
-/// A clock that stands still until the test moves it: the only clock a deadline test reads, so no
-/// deadline passes because the test ran slowly.
+/// A clock that stands still until the test moves it, so no deadline passes for a slow test.
 final class ManualClock: @unchecked Sendable {
   private let lock = NSLock()
   private var current: TimeInterval = 1_000
@@ -28,10 +27,8 @@ final class ManualClock: @unchecked Sendable {
   }
 }
 
-/// The overall deadline of `traceClassified`: each phase's wait ends at it, probing is never cut,
-/// what is known survives, and cancellation outranks it. Every trace runs against
-/// ``FakeICMPNetwork`` (two hops, both 127.0.0.1) on a clock only the test moves, under a 20 s
-/// watchdog with every hold at 60 s.
+/// The overall deadline of `traceClassified`, against ``FakeICMPNetwork`` (two hops, both
+/// 127.0.0.1) on a clock only the test moves, under a 20 s watchdog with every hold at 60 s.
 @Suite("Deadline for classified traces")
 struct DeadlineTraceTests {
   static let watchdog: TimeInterval = 20
@@ -135,6 +132,23 @@ struct DeadlineTraceTests {
     return phase
   }
 
+  /// `network`'s probe send, which runs `move` as probe `n` goes out, counting sends.
+  static func send(
+    _ network: FakeICMPNetwork, onSend n: Int = 1, counting sends: Locked<Int> = Locked(0),
+    _ move: @escaping @Sendable () -> Void
+  ) -> TestSeams.SendProbe {
+    let connecting = network.connectingSend
+    return { fd, bytes, destination, length in
+      if sends.mutate({
+        $0 += 1
+        return $0
+      }) == n {
+        move()
+      }
+      return connecting(fd, bytes, destination, length)
+    }
+  }
+
   static func hopSummary(_ trace: ClassifiedTrace) -> [String] {
     trace.hops.map { "\($0.ttl) \($0.ip ?? "*") \($0.outcome)" }
   }
@@ -187,19 +201,10 @@ struct DeadlineTraceTests {
       Self.start(Self.tracer(Self.config(total: .infinity)), on: network, clock: clock.now)
     ).get()
     let sends = Locked(0)
-    let connecting = network.connectingSend
     let during = try await Self.finish(
       Self.start(
         Self.tracer(Self.config(total: 30)), on: network, clock: clock.now,
-        send: { fd, bytes, destination, length in
-          if sends.mutate({ count in
-            count += 1
-            return count
-          }) == 2 {
-            clock.jump(by: 31)
-          }
-          return connecting(fd, bytes, destination, length)
-        })
+        send: Self.send(network, onSend: 2, counting: sends) { clock.jump(by: 31) })
     ).get()
     #expect(sends.mutate { $0 } == 3)
     #expect(Self.hopSummary(during) == Self.hopSummary(reference))
@@ -259,22 +264,11 @@ struct DeadlineTraceTests {
       defer { gate.open() }
       let resolver = ScriptedPublicIPResolver(
         .ignoringCancellation(gate, PublicIPResolverTests.observation("9.9.9.9")))
-      let moved = Locked(false)
-      let connecting = network.connectingSend
       let result = try await Self.finish(
         Self.start(
           Self.tracer(
             Self.config(total: 30, noReverseDNS: true, publicIPResolver: .custom(resolver))),
-          on: network, clock: clock.now,
-          send: { fd, bytes, destination, length in
-            if !moved.mutate({ was in
-              defer { was = true }
-              return was
-            }) {
-              clock.jump(by: 27)
-            }
-            return connecting(fd, bytes, destination, length)
-          })
+          on: network, clock: clock.now, send: Self.send(network) { clock.jump(by: 27) })
       ).get()
       #expect(resolver.asked.value == 1)
       #expect(result.deadlineExceededPhase == .publicIP && result.publicIP == nil)
@@ -330,24 +324,14 @@ struct DeadlineTraceTests {
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
     defer { network.stop() }
     let resolver = ScriptedPublicIPResolver(.answer(PublicIPResolverTests.observation("9.9.9.9")))
-    let moved = Locked(false)
-    let connecting = network.connectingSend
     // The deadline passes as the burst starts; probing runs on, then nothing is known and the
     // question would have been asked.
     let result = try await Self.finish(
       Self.start(
         Self.tracer(
           Self.config(total: 30, noReverseDNS: true, publicIPResolver: .custom(resolver))),
-        on: network, clock: clock.now,
-        send: { fd, bytes, destination, length in
-          if !moved.mutate({ was in
-            defer { was = true }
-            return was
-          }) {
-            clock.jump(by: 31)
-          }
-          return connecting(fd, bytes, destination, length)
-        }, host: "127.0.0.1")
+        on: network, clock: clock.now, send: Self.send(network) { clock.jump(by: 31) },
+        host: "127.0.0.1")
     ).get()
     #expect(result.deadlineExceededPhase == .publicIP && result.publicIP == nil)
     #expect(resolver.asked.value == 0)
@@ -360,9 +344,8 @@ struct DeadlineTraceTests {
     arguments: InTimeQuestion.allCases)
   func inTimePublicIPMissIsNotACut(_ question: InTimeQuestion) async throws {
     let clock = ManualClock()
-    // The trace reads its clock for the deadline, resolution's cutoff, the handoff, and the
-    // question's check, cutoff and time left (reads 1 to 6): the question runs in time. The
-    // clock passes the deadline at the next read, after the question has ended.
+    // Reads 1-6 (deadline, resolution cutoff, handoff, the question's check, cutoff and time
+    // left) see time left; the clock passes the deadline at read 7, after the question ended.
     clock.jump(by: 31, atRead: 7)
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
     defer { network.stop() }
@@ -461,7 +444,15 @@ struct DeadlineTraceTests {
   @Test("A database lookup that completes with a miss is not a cut, whatever the clock says after")
   func completedASNMissIsNotACut() async throws {
     let local = LocalASNResolver(source: .embedded)
-    let address = try await Self.addressMissingFromDatabase(local)
+    await local.preload()
+    // A globally routable address the embedded database does not cover.
+    var missing: String?
+    for candidate in ["2a0f:ffff:ffff::1", "2c0f:ffff:ffff::1", "240f:ffff:ffff::1", "7.7.7.7"]
+    where try await local.resolve(ipv4Addrs: [candidate], timeout: 1.5)[candidate] == nil {
+      missing = candidate
+      break
+    }
+    let address = try #require(missing, "every candidate address is in the database")
     let clock = ManualClock()
     // Read 1 takes the deadline and read 2 the cutoff; a third read, after the lookup completed,
     // would find the deadline passed. Inside the 1.5 s budget, so the overall deadline binds.
@@ -473,16 +464,6 @@ struct DeadlineTraceTests {
     }
     #expect(result.answers?[address] == nil)
     #expect(!result.cut)
-  }
-
-  /// A globally routable address the embedded database does not cover, found by asking it.
-  static func addressMissingFromDatabase(_ local: LocalASNResolver) async throws -> String {
-    await local.preload()
-    for candidate in ["2a0f:ffff:ffff::1", "2c0f:ffff:ffff::1", "240f:ffff:ffff::1", "7.7.7.7"]
-    where try await local.resolve(ipv4Addrs: [candidate], timeout: 1.5)[candidate] == nil {
-      return candidate
-    }
-    return try #require(nil as String?, "every candidate address is in the database")
   }
 
   @Test("A fallback flight that ends at its own budget, before the caller's deadline, is not a cut")
