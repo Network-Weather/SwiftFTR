@@ -1988,13 +1988,25 @@ struct DNSClient {
     cutoff: TimeInterval? = nil
   ) async -> [String]? {
     for server in servers {
-      if DiscoveryClock.current.hasPassed(cutoff) { return nil }
-      // After cancellation each remaining attempt throws before it opens a socket.
-      let answers = try? await runDNSQuery(
-        server: server, query: name, queryType: DNSRecordType.txt.rawValue, timeout: timeout,
-        cutoff: cutoff, interface: nil, sourceIP: nil
-      ).answers
-      if let answers, let strings = txtStrings(from: answers) { return strings }
+      let clock = DiscoveryClock.current
+      if clock.hasPassed(cutoff) {
+        // Not tried because the cutoff had passed.
+        ASNDeadlineReport.note()
+        return nil
+      }
+      // Whether the cutoff, not this server's own `timeout`, is the earlier end of its exchange.
+      let cutoffBinds = cutoff.map { $0 <= clock.now() + timeout } ?? false
+      do {
+        // After cancellation each remaining attempt throws before it opens a socket.
+        let answers = try await runDNSQuery(
+          server: server, query: name, queryType: DNSRecordType.txt.rawValue, timeout: timeout,
+          cutoff: cutoff, interface: nil, sourceIP: nil
+        ).answers
+        if let strings = txtStrings(from: answers) { return strings }
+      } catch DNSError.timeout where cutoffBinds {
+        // The cutoff ended this exchange.
+        ASNDeadlineReport.note()
+      } catch {}
     }
     return nil
   }

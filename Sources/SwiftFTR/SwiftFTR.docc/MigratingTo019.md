@@ -823,30 +823,20 @@ case .deadlineExceeded(let phase): log("ran out of time in \(phase)")
 ## A classified trace has an overall deadline
 
 **What changed.** `traceClassified` takes one deadline when it starts:
-``SwiftFTRConfig/overallTimeout``, or by default ``SwiftFTRConfig/defaultOverallTimeout``, the
-sum of the configuration's phase budgets plus one second (39.75 s with every default). Probing is
-never cut: if the deadline has passed when the probes would start, the call throws
-``TracerouteError/deadlineExceeded(phase:)``; once they start, they run their whole `maxWaitMs`
-window. After that, reverse DNS, the public-IP question and the ASN lookup each stop waiting at
-the deadline, keep what they already had, and the trace is returned with
-``ClassifiedTrace/deadlineExceededPhase`` naming the phase that ran out. Nothing new is asked once
-the deadline has passed; a configured, seeded or cached address, cached hostnames and ASN data
-already held are still used.
+``SwiftFTRConfig/overallTimeout``, or ``SwiftFTRConfig/defaultOverallTimeout`` (the phase budgets
+plus one second, 39.75 s by default). Probing is never cut: past the deadline before the probes
+start, the call throws ``TracerouteError/deadlineExceeded(phase:)``. Afterwards reverse DNS, the
+public-IP question and the ASN lookup each stop waiting at the deadline and keep what they had,
+and ``ClassifiedTrace/deadlineExceededPhase`` names the phase a wait was cut in.
 
 **What a caller sees.**
 
-- With the default total, a trace whose phases keep to their own budgets is unchanged, and
-  `deadlineExceededPhase` is `nil` (absent from its JSON).
-- An `ASNResolver` you pass to `traceClassified` that has not answered by the deadline is
-  abandoned: the trace returns without its ASN data, `deadlineExceededPhase` is
-  ``TracePhase/classification``. In 0.18 the call waited for it however long it took. It still
-  receives 1.5 s as its `timeout` and is not cut there.
-- A trace suspended across the deadline between resolving and probing (a long process stall)
-  throws `deadlineExceeded(phase: .resolution)` instead of probing late.
+- A trace whose phases keep to their own budgets is unchanged; `deadlineExceededPhase` is `nil`.
+- An `ASNResolver` you pass that has not answered by the deadline is abandoned, and the phase is
+  ``TracePhase/classification``; 0.18 waited for it however long it took.
+- A trace stalled across the deadline between resolving and probing throws instead of probing late.
 - A cancellation, yours or the tracer's, is reported even when the trace also failed or ran out of
-  time.
-- A reader built against 0.18 ignores `deadlineExceededPhase`, so it cannot tell a cut trace from a
-  complete one.
+  time. A reader built against 0.18 ignores `deadlineExceededPhase`.
 
 **What to change.** Nothing, unless your `ASNResolver` can legitimately take longer than the
 default total: set `overallTimeout` to a larger value, or to `.infinity` for no overall limit

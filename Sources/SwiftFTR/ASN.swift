@@ -509,8 +509,6 @@ public struct CymruDNSResolver: ASNResolver, PublishingASNResolver {
 
     let txts = await DNSClient.queryTXT(
       name: q, timeout: timeout, servers: servers, cutoff: cutoff)
-    // No answer by the cutoff: the cutoff ended the query, or it was not sent.
-    if txts == nil, DiscoveryClock.current.hasPassed(cutoff) { ASNDeadlineReport.note() }
     guard let txts = txts, let first = txts.first else { return nil }
 
     // Format: "AS | BGP Prefix | CC | Registry | Allocated"
@@ -537,7 +535,6 @@ public struct CymruDNSResolver: ASNResolver, PublishingASNResolver {
 
     let txts = await DNSClient.queryTXT(
       name: qn, timeout: timeout, servers: servers, cutoff: cutoff)
-    if txts == nil, DiscoveryClock.current.hasPassed(cutoff) { ASNDeadlineReport.note() }
     guard let txts = txts, let first = txts.first else { return nil }
 
     // Typical format: "AS | AS Name | CC | Registry | Allocated"

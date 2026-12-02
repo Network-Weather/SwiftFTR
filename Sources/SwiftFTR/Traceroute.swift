@@ -936,11 +936,11 @@ public actor SwiftFTR {
       return try await resolveDestination(
         host, prefer: config.preferredFamily, until: cutoff.instant, clock: deadline.clock,
         handle: handle)
-    } catch {
-      if !error.isCancellation, cutoff.overallBinds, deadline.hasPassed {
-        throw TracerouteError.deadlineExceeded(phase: .resolution)
-      }
-      throw error
+    } catch TracerouteError.resolutionFailed(_, let details?)
+      where details == "timed out" && cutoff.overallBinds
+    {
+      // The lookup's wait ended at its cutoff, and the cutoff was this deadline.
+      throw TracerouteError.deadlineExceeded(phase: .resolution)
     }
   }
 
