@@ -91,3 +91,29 @@ func raceDeadline<Value: Sendable>(
   if case .expired = outcome, Task.isCancelled { throw CancellationError() }
   return outcome
 }
+
+/// A phase of a classified trace, as ``ClassifiedTrace/deadlineExceededPhase`` and
+/// ``TracerouteError/deadlineExceeded(phase:)`` name it.
+///
+/// Open: coded as a single string, so a build that meets a phase it does not know (one a later
+/// version adds) keeps it as that string instead of failing to decode the whole trace.
+public struct TracePhase: RawRepresentable, Hashable, Sendable, Codable, CustomStringConvertible {
+  public let rawValue: String
+
+  public init(rawValue: String) {
+    self.rawValue = rawValue
+  }
+
+  public var description: String { rawValue }
+
+  /// Resolving the destination, up to the moment the probes would start.
+  public static let resolution = TracePhase(rawValue: "resolution")
+  /// Reverse DNS for the hop addresses.
+  public static let hopReverseDNS = TracePhase(rawValue: "hopReverseDNS")
+  /// The public-address question.
+  public static let publicIP = TracePhase(rawValue: "publicIP")
+  /// Reverse DNS for the destination and the public address, when they are not hops.
+  public static let endpointReverseDNS = TracePhase(rawValue: "endpointReverseDNS")
+  /// The ASN lookup that classification uses.
+  public static let classification = TracePhase(rawValue: "classification")
+}

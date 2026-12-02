@@ -66,6 +66,36 @@ extension SwiftFTRConfig {
     try validatePositiveTimeout(resolutionTimeout, named: "resolutionTimeout")
   }
 
+  /// Validates ``overallTimeout``, which only `traceClassified` uses: `nil`, positive infinity, or
+  /// finite in (0, `Int32.max`].
+  func validateOverallTimeout() throws {
+    guard let overallTimeout, overallTimeout != .infinity else { return }
+    try validatePositiveTimeout(overallTimeout, named: "overallTimeout")
+  }
+
+  /// The ASN lookup budget of one classification, in seconds.
+  static let classificationTimeout: TimeInterval = 1.5
+
+  /// The scheduling allowance ``defaultOverallTimeout`` adds to the phase budgets, in seconds.
+  static let overallTimeoutAllowance: TimeInterval = 1
+
+  /// The overall deadline a `traceClassified` call takes when ``overallTimeout`` is `nil`: a
+  /// conservative sum of this configuration's phase budgets (resolution, the probe burst's send
+  /// retries and its receive window, both reverse-DNS waves unless ``noReverseDNS``, the
+  /// public-IP question unless the strategy is ``PublicIPResolverStrategy/disabled``, and the ASN
+  /// lookup) plus ``overallTimeoutAllowance``, clamped to `Int32.max` seconds. With every default,
+  /// 39.75 s. Not a compatibility guarantee: a phase that keeps to its own budget never meets it.
+  public var defaultOverallTimeout: TimeInterval {
+    var total = resolutionTimeout + traceBurstSendRetryBudget + TimeInterval(maxWaitMs) / 1000
+    if !noReverseDNS { total += 2 * rdnsLookupTimeoutForConstruction }
+    if case .disabled = publicIPResolver {} else { total += publicIPDiscoveryTimeoutForOperation }
+    total += Self.classificationTimeout + Self.overallTimeoutAllowance
+    return min(total, ConfigurationLimits.maximumTimeout)
+  }
+
+  /// The overall total a `traceClassified` call uses: ``overallTimeout``, or the default.
+  var effectiveOverallTimeout: TimeInterval { overallTimeout ?? defaultOverallTimeout }
+
   /// A safe cache TTL used while retaining invalid public input for operation-time validation.
   var cacheTTLForConstruction: TimeInterval {
     guard

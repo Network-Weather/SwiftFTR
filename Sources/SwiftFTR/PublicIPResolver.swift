@@ -174,8 +174,9 @@ func askWithinDeadline(_ resolver: any PublicIPResolver, _ request: PublicIPRequ
   -> PublicIPObservation?
 {
   let deadline = request.deadline
-  // Nothing is started for a caller already cancelled.
+  // Nothing is started for a caller already cancelled, or once the deadline has passed.
   try Task.checkCancellation()
+  if ContinuousClock.now >= deadline { return nil }
   let race = DeadlineRace<PublicIPObservation?>(hasPassed: { ContinuousClock.now >= deadline })
   let arm = TestSeams.armPublicIPDeadline ?? sleepUntilDeadline
   let outcome = try await withTaskCancellationHandler {

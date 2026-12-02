@@ -26,6 +26,18 @@ struct LibraryPublicIPResolver: PublicIPResolver {
       sourceIP: request.sourceIP, enableLogging: enableLogging,
       budget: secondsUntil(request.deadline), requirePublic: true)
   }
+
+  /// ``publicIP(for:)`` ended at `deadline`, an instant on `DiscoveryClock.current`, rather than
+  /// at `request.deadline`: the tracer's path, which passes its instant down unchanged instead of
+  /// converting it to seconds and back.
+  func publicIP(for request: PublicIPRequest, until deadline: TimeInterval) async throws
+    -> PublicIPObservation?
+  {
+    try await publicIPDiscovery(
+      family: request.family, stunTimeout: stunTimeout, interface: request.interface,
+      sourceIP: request.sourceIP, enableLogging: enableLogging, until: deadline,
+      requirePublic: true)
+  }
 }
 
 /// The library resolver's discovery of one family: the test substitute when one is bound,
@@ -58,6 +70,30 @@ func publicIPDiscovery(
   budget: TimeInterval,
   requirePublic: Bool
 ) async throws -> PublicIPObservation? {
+  let deadline: TimeInterval?
+  // `!(budget > 0)` also refuses NaN: a deadline already passed.
+  if !(budget > 0) {
+    deadline = -.infinity
+  } else {
+    deadline = budget.isFinite && budget < 1e9 ? DiscoveryClock.current.now() + budget : nil
+  }
+  return try await publicIPDiscovery(
+    family: family, stunTimeout: stunTimeout, interface: interface, sourceIP: sourceIP,
+    enableLogging: enableLogging, until: deadline, requirePublic: requirePublic)
+}
+
+/// ``publicIPDiscovery(family:stunTimeout:interface:sourceIP:enableLogging:budget:requirePublic:)``
+/// ended at `deadline`, an instant on `DiscoveryClock.current` (`nil`: none). One that has passed
+/// ends discovery before it starts.
+func publicIPDiscovery(
+  family: IPAddressFamily,
+  stunTimeout: TimeInterval,
+  interface: String?,
+  sourceIP: String?,
+  enableLogging: Bool,
+  until deadline: TimeInterval?,
+  requirePublic: Bool
+) async throws -> PublicIPObservation? {
   try Task.checkCancellation()
   // A zone that names no interface (`::1%`, `fe80::1%nope`) would bind with no scope at all.
   if let sourceIP,
@@ -69,11 +105,8 @@ func publicIPDiscovery(
     }
     return nil
   }
-  // `!(budget > 0)` also refuses NaN.
-  guard budget > 0 else { throw PublicIPDiscoveryTimeout() }
-  let bounded = budget.isFinite && budget < 1e9
   let clock = DiscoveryClock.current
-  let deadline = bounded ? clock.now() + budget : nil
+  if clock.hasPassed(deadline) { throw PublicIPDiscoveryTimeout() }
 
   guard let substitute = TestSeams.discoverPublicIP else {
     let outcome: Result<STUNPublicIP, Error>
@@ -93,7 +126,7 @@ func publicIPDiscovery(
 
   let request = PublicIPRequest(
     family: family, interface: interface, sourceIP: sourceIP,
-    deadline: bounded ? .now + .seconds(budget) : .now + .seconds(1e9))
+    deadline: .now + .seconds(deadline.map { max(0, min($0 - clock.now(), 1e9)) } ?? 1e9))
   let discover: @Sendable () async throws -> PublicIPObservation = {
     let found = try await substitute(request)
     return PublicIPObservation(address: found.ip, family: family, source: .stun)
