@@ -30,7 +30,7 @@ jobs:
       - name: Build (debug, with tests)
         run: swift build -c debug --build-tests
       - name: Test (debug, offline selection, sandboxed to loopback)
-        run: scripts/offline-test.sh
+        run: Scripts/offline-test.sh
       - name: Build (release)
         run: swift build -c release
       - name: Build external-package integration

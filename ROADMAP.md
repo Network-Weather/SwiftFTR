@@ -54,7 +54,7 @@ a network that drops mid-operation, a peer that accepts and then goes silent.
   is in flight); an answer or "no such record" from it closing the breaker, and a timeout
   re-arming the interval, perhaps with backoff; and tests on an injected clock for each.
 - **A per-path tripwire for the offline selection**: CI runs the offline selection in a sandbox
-  that kills the test process on outbound traffic that is not loopback (`scripts/offline-test.sh`).
+  that kills the test process on outbound traffic that is not loopback (`Scripts/offline-test.sh`).
   That does not name the test that reached out, and it does not see lookups the system DNS daemon
   makes for the process (forward resolution, reverse-DNS daemon queries). A test-only check on
   each real path in `Sources/` would cover both. A design review found it must also follow test

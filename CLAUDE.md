@@ -135,7 +135,7 @@ SwiftFTR is a fast, parallel traceroute library for macOS using ICMP datagram so
 ## Testing Notes
 
 - **Offline runs**: Use `SKIP_NETWORK_TESTS=1 PTR_SKIP_STUN=1` for deterministic test runs
-- **Offline sandbox**: CI runs `scripts/offline-test.sh` (after `swift build --build-tests`): the offline selection under `scripts/offline.sb`, which kills the test process on outbound traffic that is not loopback
+- **Offline sandbox**: CI runs `Scripts/offline-test.sh` (after `swift build --build-tests`): the offline selection under `Scripts/offline.sb`, which kills the test process on outbound traffic that is not loopback
 - **`NetworkTestGate`**: Actor-based concurrency limiter in tests that perform real network I/O
 - **Public-IP tests**: The legacy suite is split across both test gates; set both for an offline run
 - **ICMP on CI**: Network traces do NOT work on GitHub cloud runners; integration tests require self-hosted runners or local execution
