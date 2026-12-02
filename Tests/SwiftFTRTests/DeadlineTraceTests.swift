@@ -353,6 +353,31 @@ struct DeadlineTraceTests {
     #expect(resolver.asked.value == 0)
   }
 
+  enum InTimeQuestion: String, CaseIterable, Sendable { case answeredNothing, disabled }
+
+  @Test(
+    "A question answered with nothing in time, or not asked by a disabled strategy, is not a cut",
+    arguments: InTimeQuestion.allCases)
+  func inTimePublicIPMissIsNotACut(_ question: InTimeQuestion) async throws {
+    let clock = ManualClock()
+    // The trace reads its clock for the deadline, resolution's cutoff, the handoff, and the
+    // question's check, cutoff and time left (reads 1 to 6): the question runs in time. The
+    // clock passes the deadline at the next read, after the question has ended.
+    clock.jump(by: 31, atRead: 7)
+    let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
+    defer { network.stop() }
+    let resolver = ScriptedPublicIPResolver(.answer(nil))
+    let strategy: PublicIPResolverStrategy =
+      question == .disabled ? .disabled : .custom(resolver)
+    let result = try await Self.finish(
+      Self.start(
+        Self.tracer(Self.config(total: 30, noReverseDNS: true, publicIPResolver: strategy)),
+        on: network, clock: clock.now, host: "127.0.0.1")
+    ).get()
+    #expect(result.deadlineExceededPhase == nil && result.publicIP == nil)
+    #expect(resolver.asked.value == (question == .disabled ? 0 : 1))
+  }
+
   @Test("Work whose task starts after the deadline is never invoked")
   func expiryCheckedInTheTask() async throws {
     let clock = ManualClock()
@@ -421,6 +446,32 @@ struct DeadlineTraceTests {
     #expect(result.answers?[address]?.asn == CymruTXTFixture.asn)
     #expect(result.answers?[address]?.name == "")
     #expect(result.cut)
+  }
+
+  @Test("A database lookup that completes with a miss is not a cut, whatever the clock says after")
+  func completedASNMissIsNotACut() async throws {
+    let local = LocalASNResolver(source: .embedded)
+    await local.preload()
+    // A globally routable address the embedded database does not cover.
+    let candidates = ["2a0f:ffff:ffff::1", "2c0f:ffff:ffff::1", "240f:ffff:ffff::1", "7.7.7.7"]
+    var missing: String?
+    for candidate in candidates
+    where try await local.resolve(ipv4Addrs: [candidate], timeout: 1.5)[candidate] == nil {
+      missing = candidate
+      break
+    }
+    let address = try #require(missing, "every candidate address is in the database")
+    let clock = ManualClock()
+    // Read 1 takes the deadline and read 2 the cutoff; a third read, after the lookup completed,
+    // would find the deadline passed. Inside the 1.5 s budget, so the overall deadline binds.
+    clock.jump(by: 2, atRead: 3)
+    let deadline = TraceDeadline(
+      instant: clock.now() + 1, clock: DiscoveryClock(now: clock.now, slice: 0.01))
+    let result = try await TestSeams.$monotonicClock.withValue(clock.now) {
+      try await SwiftFTR.asnAnswers([address], resolver: local, deadline: deadline)
+    }
+    #expect(result.answers?[address] == nil)
+    #expect(!result.cut)
   }
 
   enum CallerASN: String, CaseIterable, Sendable {
