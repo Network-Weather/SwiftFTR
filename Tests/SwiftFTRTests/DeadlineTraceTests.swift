@@ -304,8 +304,7 @@ struct DeadlineTraceTests {
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
     defer { network.stop() }
     let publicAddress = uniqueASNTestAddress()
-    let other = uniqueASNTestAddress()
-    let ptr = PTR(gated: ["127.0.0.1", other], names: [publicAddress: "edge.example"])
+    let ptr = PTR(gated: ["127.0.0.1"], names: [publicAddress: "edge.example"])
     defer { ptr.gate.open() }
     // Known before the trace: the public address (a seed), its name, and its ASN.
     #expect(await ptr.cache.lookup(publicAddress) == "edge.example")
@@ -320,7 +319,7 @@ struct DeadlineTraceTests {
     #expect(result.deadlineExceededPhase == .hopReverseDNS)
     #expect(result.publicIP == publicAddress && result.publicHostname == "edge.example")
     #expect(result.clientASN == 64500)
-    // The endpoint wave asked nothing new: the hop query is the only one in flight.
+    // The endpoint wave answered from the cache: the hop query is the only one in flight.
     #expect(await ptr.cache.inFlightCount == 1)
     #expect(ptr.count(publicAddress) == 1)
   }
