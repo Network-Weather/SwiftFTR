@@ -276,6 +276,11 @@ Unreleased
 
 ### Tooling
 
+- **CI runs the offline tests in a sandbox that allows only loopback.** `scripts/offline-test.sh`
+  runs the offline selection under `scripts/offline.sb`, which kills the test process on any
+  other outbound traffic, so a test that reaches the network fails the run even if it would not
+  have noticed. Two STUN fallback tests that still ran live with only `SKIP_NETWORK_TESTS=1` set
+  now skip (#200). Lookups the system DNS daemon makes for the process are not covered.
 - **`testDatabaseReleasedAfterLastResolverGoesAway` waits for the release** (#189). It failed
   intermittently in CI because it read the store the instant the resolver's scope ended, and the
   release is not that prompt: on 0.18 the task that loaded the database still held it as its

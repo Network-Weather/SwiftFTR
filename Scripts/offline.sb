@@ -1,0 +1,8 @@
+(version 1)
+; The offline test selection may reach loopback only. Any other outbound packet or connection
+; kills the test process on the spot, so a test that reaches the network fails the run whether or
+; not it would have noticed. Lookups the system DNS daemon makes for the process are not covered:
+; they leave from the daemon, not from the test process.
+(allow default)
+(deny network-outbound (remote ip "*:*") (with send-signal SIGKILL))
+(allow network-outbound (remote ip "localhost:*"))
