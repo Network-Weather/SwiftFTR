@@ -461,16 +461,7 @@ struct DeadlineTraceTests {
   @Test("A database lookup that completes with a miss is not a cut, whatever the clock says after")
   func completedASNMissIsNotACut() async throws {
     let local = LocalASNResolver(source: .embedded)
-    await local.preload()
-    // A globally routable address the embedded database does not cover.
-    let candidates = ["2a0f:ffff:ffff::1", "2c0f:ffff:ffff::1", "240f:ffff:ffff::1", "7.7.7.7"]
-    var missing: String?
-    for candidate in candidates
-    where try await local.resolve(ipv4Addrs: [candidate], timeout: 1.5)[candidate] == nil {
-      missing = candidate
-      break
-    }
-    let address = try #require(missing, "every candidate address is in the database")
+    let address = try await Self.addressMissingFromDatabase(local)
     let clock = ManualClock()
     // Read 1 takes the deadline and read 2 the cutoff; a third read, after the lookup completed,
     // would find the deadline passed. Inside the 1.5 s budget, so the overall deadline binds.
@@ -480,6 +471,46 @@ struct DeadlineTraceTests {
     let result = try await TestSeams.$monotonicClock.withValue(clock.now) {
       try await SwiftFTR.asnAnswers([address], resolver: local, deadline: deadline)
     }
+    #expect(result.answers?[address] == nil)
+    #expect(!result.cut)
+  }
+
+  /// A globally routable address the embedded database does not cover, found by asking it.
+  static func addressMissingFromDatabase(_ local: LocalASNResolver) async throws -> String {
+    await local.preload()
+    for candidate in ["2a0f:ffff:ffff::1", "2c0f:ffff:ffff::1", "240f:ffff:ffff::1", "7.7.7.7"]
+    where try await local.resolve(ipv4Addrs: [candidate], timeout: 1.5)[candidate] == nil {
+      return candidate
+    }
+    return try #require(nil as String?, "every candidate address is in the database")
+  }
+
+  @Test("A fallback flight that ends at its own budget, before the caller's deadline, is not a cut")
+  func sharedWorkBudgetIsNotACut() async throws {
+    // The origin query is silent, so the fallback flight's query ends only at its own budget.
+    let fixture = try CymruTXTFixture(answersOrigin: false, name: .silent)
+    defer { fixture.stop() }
+    let clock = ManualClock()
+    // The caller's deadline binds (inside the 1.5 s classification budget) and lies past the
+    // flight's own 0.2 s budget.
+    let deadline = TraceDeadline(
+      instant: clock.now() + 1, clock: DiscoveryClock(now: clock.now, slice: 0.01))
+    let hybrid = HybridASNResolver(
+      local: EnrichmentLifetimeTests.failingLocalResolver(),
+      dns: CachingASNResolver(base: CymruDNSResolver(servers: ["127.0.0.1"])),
+      fallbackTimeout: 0.2)
+    let address = fixture.address
+    let lookup = Task {
+      try await fixture.bind(MovableClock()) {
+        try await TestSeams.$monotonicClock.withValue(clock.now) {
+          try await SwiftFTR.asnAnswers([address], resolver: hybrid, deadline: deadline)
+        }
+      }
+    }
+    #expect(await eventually(within: Self.watchdog) { fixture.originQueries.value > 0 })
+    // Past the flight's budget, not the caller's deadline: the flight ends, and so the wait.
+    clock.jump(by: 0.5)
+    let (result, _) = try await measure(within: Self.watchdog) { try await lookup.value }
     #expect(result.answers?[address] == nil)
     #expect(!result.cut)
   }
