@@ -1244,6 +1244,7 @@ public actor SwiftFTR {
         to: host, vpnContext: vpnContext, resolver: resolver, options: options, handle: handle,
         deadline: deadline)
     } catch {
+      if let beforeCommit = TestSeams.beforeClassifiedCommit { await beforeCommit() }
       // Reported here, on the actor that `cancelActiveTraces()` runs on, so a tracer cancellation
       // that arrived after the caller's but before this point is the one reported. A cancellation,
       // the tracer's or the caller's, outranks any other outcome, the deadline included.
@@ -1346,6 +1347,9 @@ public actor SwiftFTR {
         trace: tr, destinationIP: destIP, asnMap: asnMap, publicIP: effectivePublicIP,
         vpnContext: effectiveVPNContext)
 
+      if let beforeCommit = TestSeams.beforeClassifiedCommit { await beforeCommit() }
+      // The final decision, with no suspension after it: a cancellation outranks the deadline's
+      // cut, which outranks nothing here because the result is returned either way.
       try handle.checkCancellation()
 
       // Enhance classified result with hostnames

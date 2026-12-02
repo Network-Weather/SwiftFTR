@@ -162,4 +162,9 @@ enum TestSeams {
   /// Called with each address whose answer a deadline-bounded reverse-DNS batch has kept, so a
   /// test can pass the deadline only once an answer is in.
   @TaskLocal static var observeBatchAnswer: (@Sendable (_ address: String) -> Void)?
+
+  /// Awaited by `traceClassified` after its last phase, or when it is about to throw, just before
+  /// it decides between a cancellation, the deadline and the outcome, so a test can record a
+  /// cancellation after the deadline has passed but before that decision.
+  @TaskLocal static var beforeClassifiedCommit: (@Sendable () async -> Void)?
 }
