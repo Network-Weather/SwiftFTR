@@ -83,7 +83,7 @@ extension SwiftFTRConfig {
   /// conservative sum of this configuration's phase budgets (resolution, the probe burst's send
   /// retries and its receive window, both reverse-DNS waves unless ``noReverseDNS``, the
   /// public-IP question unless the strategy is ``PublicIPResolverStrategy/disabled``, and the ASN
-  /// lookup) plus ``overallTimeoutAllowance``, clamped to `Int32.max` seconds. With every default,
+  /// lookup) plus a one-second scheduling allowance, clamped to `Int32.max` seconds. With every default,
   /// 39.75 s. Not a compatibility guarantee: a phase that keeps to its own budget never meets it.
   public var defaultOverallTimeout: TimeInterval {
     var total = resolutionTimeout + traceBurstSendRetryBudget + TimeInterval(maxWaitMs) / 1000
