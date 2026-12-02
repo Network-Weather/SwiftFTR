@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Receives ASN answers as a lookup learns them. An origin whose AS name is still pending is an
 /// answer with an empty name; a later call can replace it with the named entry.
@@ -28,6 +29,17 @@ protocol PublishingASNResolver: ASNResolver {
     _ addresses: [String], timeout: TimeInterval, deadline: TimeInterval,
     publish: @escaping ASNPublish
   ) async throws -> [String: ASNInfo]
+}
+
+/// Whether the caller's deadline stopped a built-in resolver's work for it: a wait that the
+/// deadline ended, or work not started because the deadline had passed. The tracer binds a flag
+/// around one call and reads it afterwards; it is set only where that happens, never inferred from
+/// what is missing. Shared work runs on its own budget, so its task binds none.
+enum ASNDeadlineReport {
+  @TaskLocal static var expired: OSAllocatedUnfairLock<Bool>?
+
+  /// Records that the caller's deadline stopped something, if a flag is bound.
+  static func note() { expired?.withLock { $0 = true } }
 }
 
 /// The deadline a public `resolve(ipv4Addrs:timeout:)` call takes on entry: `timeout` seconds from
@@ -66,13 +78,16 @@ final class SharedASNWork<Value: Sendable>: @unchecked Sendable {
   /// Starts `body` at once. `body` receives the work's own publish function.
   init(_ body: @escaping @Sendable (_ publish: @escaping ASNPublish) async throws -> Value) {
     Task { [self] in
-      let result: Result<Value, Error>
-      do {
-        result = .success(try await body { self.publish($0) })
-      } catch {
-        result = .failure(error)
+      // Runs on its own budget: its cutoffs are not any caller's deadline.
+      await ASNDeadlineReport.$expired.withValue(nil) {
+        let result: Result<Value, Error>
+        do {
+          result = .success(try await body { self.publish($0) })
+        } catch {
+          result = .failure(error)
+        }
+        self.end(result)
       }
-      self.end(result)
     }
   }
 
@@ -113,6 +128,8 @@ final class SharedASNWork<Value: Sendable>: @unchecked Sendable {
       }
     }
     let snapshot = lock.withLock { Snapshot(answers: answers, outcome: outcome) }
+    // Not ended, and not left for a cancellation: the deadline ended this wait.
+    if snapshot.outcome == nil, deadline != nil, !Task.isCancelled { ASNDeadlineReport.note() }
     forward?(snapshot.answers)
     return snapshot
   }

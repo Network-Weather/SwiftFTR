@@ -73,8 +73,13 @@ public actor LocalASNResolver: ASNResolver, PublishingASNResolver {
     case .notLoaded:
       // Concurrent resolvers for one source share the store's one load. Past the deadline, or
       // cancelled, only a database already resident or loading may be taken.
-      let mayStart = !DiscoveryClock.current.hasPassed(deadline) && !Task.isCancelled
-      guard let shared = await store.load(source, mayStart: mayStart) else { return nil }
+      let pastDeadline = DiscoveryClock.current.hasPassed(deadline)
+      let mayStart = !pastDeadline && !Task.isCancelled
+      guard let shared = await store.load(source, mayStart: mayStart) else {
+        // Not started because the deadline had passed.
+        if pastDeadline { ASNDeadlineReport.note() }
+        return nil
+      }
       load = shared
       loadState = .loading(load)
     }

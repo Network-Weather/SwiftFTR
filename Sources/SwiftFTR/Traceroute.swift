@@ -1405,15 +1405,14 @@ public actor SwiftFTR {
     }
     if let builtIn = resolver as? PublishingASNResolver {
       let cutoff = deadline.cutoff(cap: timeout)
-      let answers = try? await builtIn.resolve(
-        addresses, timeout: timeout, deadline: cutoff.instant, publish: { _ in })
-      // A number-only answer (its AS name still pending) is complete only if the deadline did
-      // not end the name's lookup.
-      let passed = deadline.hasPassed
-      let complete =
-        addresses.allSatisfy { answers?[$0] != nil }
-        && (!passed || addresses.allSatisfy { answers?[$0]?.name.isEmpty == false })
-      return (answers, cutoff.overallBinds && !complete && passed)
+      // Cut only if the resolver reports that this deadline stopped a wait or a start: a lookup
+      // that completed with a miss, or a record with no name, is not a cut.
+      let expired = OSAllocatedUnfairLock(initialState: false)
+      let answers = try? await ASNDeadlineReport.$expired.withValue(expired) {
+        try await builtIn.resolve(
+          addresses, timeout: timeout, deadline: cutoff.instant, publish: { _ in })
+      }
+      return (answers, cutoff.overallBinds && expired.withLock { $0 })
     }
     let outcome = try await raceDeadline(until: deadline) {
       try? await resolver.resolve(ipv4Addrs: addresses, timeout: timeout)
@@ -1590,18 +1589,20 @@ public actor SwiftFTR {
     let remaining = cutoff.instant - deadline.clock.now()
     let requestDeadline = anchor + .seconds(max(0, min(remaining, 1e9)))
     let strategy = config.publicIPResolver
-    let asked = OSAllocatedUnfairLock(initialState: false)
+    // Set from the question's own outcome: it ran out of time (``PublicIPDiscoveryTimeout``), as
+    // the library's resolver or the race on a caller's decided. An answer of nothing in time, or
+    // a disabled strategy, is not a cut.
+    let expired = OSAllocatedUnfairLock(initialState: false)
     let observation = try await effectivePublicIP(for: family, requestDeadline: requestDeadline) {
       request in
-      asked.withLock { $0 = true }
       let outcome = try await self.ask(
         strategy, request, handle: handle, libraryDeadline: cutoff.instant)
+      if case .failure(let error) = outcome, error is PublicIPDiscoveryTimeout {
+        expired.withLock { $0 = true }
+      }
       return try? outcome.get()
     }
-    let cut = asked.withLock { $0 } && observation == nil && cutoff.overallBinds
-    // The question ended at the instant on its own clock, or at `requestDeadline`, which the
-    // anchoring above can put a moment before it.
-    return (observation, cut && (deadline.hasPassed || ContinuousClock.now >= requestDeadline))
+    return (observation, cutoff.overallBinds && expired.withLock { $0 })
   }
 
   /// `request` put to `strategy`, inside `handle`'s cancellation. Only a cancellation is thrown;
@@ -1626,7 +1627,16 @@ public actor SwiftFTR {
         return try await library.publicIP(for: request, until: libraryDeadline)
       }
     case .custom(let resolver):
-      ask = { try await askWithinDeadline(resolver, request) }
+      // On a classified trace's deadline path, running out of time is reported as such.
+      let reportsExpiry = libraryDeadline != nil
+      ask = {
+        let outcome = try await askWithinDeadlineOutcome(resolver, request)
+        guard case .completed(let answer) = outcome else {
+          if reportsExpiry { throw PublicIPDiscoveryTimeout() }
+          return nil
+        }
+        return answer
+      }
     }
     return try await withTraceCancellation(handle: handle) {
       do {

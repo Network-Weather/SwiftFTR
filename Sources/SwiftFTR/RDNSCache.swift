@@ -277,6 +277,9 @@ actor RDNSCache {
 
   /// ``batchLookup(_:)``, ending its wait at `deadline` with every answer its lookups gave before
   /// the instant: `cut` is whether an address was still unanswered when the instant ended the wait.
+  /// `cut` reports only what the deadline stopped: a lookup still waiting when it passed, or, past
+  /// it, a query that would have been joined or started; never a lookup that ended in time with
+  /// no name, or an address held off or suppressed anyway.
   /// The queries themselves run on to their own timeouts, and each outcome is applied once, as for
   /// any other lookup. No query starts after the instant; past it, only cached answers are given.
   /// A `nil` deadline is ``batchLookup(_:)`` exactly. A cancelled caller is released at once with
@@ -292,7 +295,7 @@ actor RDNSCache {
       for ip in asked {
         names[ip] = await lookup(ip, admittedBy: admission, until: deadline)
       }
-      return (names, names.count < asked.count)
+      return (names, asked.contains { names[$0] == nil && refusedForDeadline($0) })
     }
     // The answers live here rather than in the cache, which may be too small or too short-lived to
     // hold them, and only those that arrive before the instant are kept.
@@ -306,12 +309,24 @@ actor RDNSCache {
         }
       }
     }
-    var (names, _) = answers.snapshot
+    var (names, returned) = answers.snapshot
     guard case .expired? = outcome else { return (names, false) }
     // The instant ends the wait for missing answers; it does not discard one the cache already
     // holds, whether it was there before the batch or arrived as the wait ended.
     for ip in asked where names[ip] == nil { names[ip] = cachedHostname(ip) }
-    return (names, names.count < asked.count)
+    return (names, asked.contains { !returned.contains($0) && names[$0] == nil })
+  }
+
+  /// Whether a lookup of `ip` past a deadline came back empty only because of the deadline: no
+  /// cached answer, and a query in flight to join or one that would have been started (the
+  /// address is neither held off nor suppressed), as ``lookup(_:admittedBy:until:)`` decides.
+  private func refusedForDeadline(_ ip: String) -> Bool {
+    guard let key = ReverseDNSQuestion(address: ip)?.key else { return false }
+    let now = self.now()
+    if let entry = cache[key], now < entry.timestamp + ttl { return false }
+    if inFlight[key] != nil { return true }
+    if let since = holdoffs[key], now < since + Self.stalledAddressHoldoff { return false }
+    return !isSuppressingLookups
   }
 
   /// The unexpired cached answer for `ip`, read without asking anything.
@@ -403,7 +418,7 @@ private final class BatchAnswers: @unchecked Sendable {
   private let deadline: TraceDeadline
   private let lock = NSLock()
   private var names: [String: String] = [:]
-  private var answered = 0
+  private var returned: Set<String> = []
   private let observe: (@Sendable (String) -> Void)?
 
   init(_ deadline: TraceDeadline, observe: (@Sendable (String) -> Void)?) {
@@ -418,16 +433,16 @@ private final class BatchAnswers: @unchecked Sendable {
       lock.unlock()
       return
     }
-    answered += 1
+    returned.insert(ip)
     if let hostname { names[ip] = hostname }
     lock.unlock()
     observe?(ip)
   }
 
-  /// The names gathered, and how many addresses' lookups returned.
-  var snapshot: (names: [String: String], answered: Int) {
+  /// The names gathered, and the addresses whose lookups returned before the instant.
+  var snapshot: (names: [String: String], returned: Set<String>) {
     lock.lock()
     defer { lock.unlock() }
-    return (names, answered)
+    return (names, returned)
   }
 }

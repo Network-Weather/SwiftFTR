@@ -173,10 +173,21 @@ func secondsUntil(_ instant: ContinuousClock.Instant) -> TimeInterval {
 func askWithinDeadline(_ resolver: any PublicIPResolver, _ request: PublicIPRequest) async throws
   -> PublicIPObservation?
 {
+  guard case .completed(let answer) = try await askWithinDeadlineOutcome(resolver, request) else {
+    return nil
+  }
+  return answer
+}
+
+/// ``askWithinDeadline(_:_:)``, telling an answer in time (`nil` included) from the deadline's
+/// ending the wait, or its having passed before the resolver was invoked.
+func askWithinDeadlineOutcome(_ resolver: any PublicIPResolver, _ request: PublicIPRequest)
+  async throws -> DeadlineOutcome<PublicIPObservation?>
+{
   let deadline = request.deadline
   // Nothing is started for a caller already cancelled, or once the deadline has passed.
   try Task.checkCancellation()
-  if ContinuousClock.now >= deadline { return nil }
+  if ContinuousClock.now >= deadline { return .expired }
   let race = DeadlineRace<PublicIPObservation?>(hasPassed: { ContinuousClock.now >= deadline })
   let arm = TestSeams.armPublicIPDeadline ?? sleepUntilDeadline
   let outcome = try await withTaskCancellationHandler {
@@ -204,8 +215,7 @@ func askWithinDeadline(_ resolver: any PublicIPResolver, _ request: PublicIPRequ
   } onCancel: {
     race.commit(.cancellation)
   }
-  guard case .completed(let answer) = outcome else { return nil }
-  return answer
+  return outcome
 }
 
 /// The default wake-up for ``askWithinDeadline(_:_:)``: a task sleeping until `deadline`.
