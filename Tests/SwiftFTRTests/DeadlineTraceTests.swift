@@ -532,6 +532,24 @@ struct DeadlineTraceTests {
     #expect(expired.withLock { $0 })
   }
 
+  @Test("A lookup that returned in time is its outcome, however late its caller resumes")
+  func inTimeLookupSurvivesLateResume() async throws {
+    let clock = ManualClock()
+    let discovery = DiscoveryClock(now: clock.now, slice: 0.01)
+    let executor = BlockingIOExecutor(maximumConcurrentOperations: 1, name: "test.late-resume")
+    struct NoSuchHost: Error {}
+    // The wait is decided (the lookup won, in time); the clock passes before its caller resumes.
+    let late: @Sendable () async -> Void = { clock.jump(by: 31) }
+    let outcome = await TestSeams.$afterLookupDecided.withValue(late) {
+      await resultOf {
+        try await awaitBlockingLookup(until: clock.now() + 30, clock: discovery, on: executor) {
+          () throws -> Int in throw NoSuchHost()
+        }
+      }
+    }
+    #expect(throws: NoSuchHost.self) { try outcome.get() }
+  }
+
   @Test("A STUN sweep that failed in time is not a timeout, however late it is decided")
   func inTimeSTUNFailureIsNotATimeout() async throws {
     let refusing = try RefusingUDPPort()
