@@ -71,7 +71,9 @@ Unreleased
   total the one change a healthy caller sees: **a caller's own `ASNResolver` that has not answered
   by the deadline is abandoned** (0.18 waited however long it took). A cancellation now outranks
   any other outcome of a classified trace. A caller's public-IP resolver is not invoked once its
-  request's deadline has passed.
+  request's deadline has passed. The phase is decided on the monotonic clock as each wait is armed
+  and each question admitted; a process suspended across the deadline (sleep, debugger) resumes
+  with it passed, and the cut goes to the first phase that then observes it.
 - **`discoverPaths` resolves its target once, before its public-IP question,** and every flow
   probes that one address, keeping the caller's name as its destination. A round-robin name could
   give flows different addresses before. A name that does not resolve now fails the run before

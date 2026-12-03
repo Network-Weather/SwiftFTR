@@ -582,6 +582,60 @@ struct DeadlineTraceTests {
     #expect(throws: NoSuchHost.self) { try outcome.get() }
   }
 
+  /// One exchange on `clock` with `send` in place of the system call and no cutoff wake-up, so
+  /// only the path under test can end it; the number of cutoff reports, and the outcome.
+  static func exchange(
+    clock: ManualClock, timeout: TimeInterval, cutoff: TimeInterval,
+    send: @escaping TestSeams.SendDatagram
+  ) async throws -> (reports: Int, outcome: Result<UDPExchangeReply, Error>) {
+    let reported = FaultCounter()
+    let outcome = try await measure(within: Self.watchdog) {
+      await TestSeams.$monotonicClock.withValue(clock.now) {
+        await TestSeams.$skipCutoffWake.withValue(true) {
+          await TestSeams.$sendDatagram.withValue(send) {
+            await resultOf {
+              try await UDPExchange.perform(
+                family: AF_INET, request: [1, 2, 3], timeout: timeout, cutoff: cutoff,
+                receiveCapacity: 64, cutoffEnded: { reported.increment() }, configure: { _ in })
+            }
+          }
+        }
+      }
+    }.0
+    return (reported.value, outcome)
+  }
+
+  @Test("A send retry the cutoff prevents reports the cutoff, keeping the send's error")
+  func cutoffStopsSendRetry() async throws {
+    let clock = ManualClock()
+    // The interface queue is full (ENOBUFS), and the cutoff passes before the retry.
+    let (reports, outcome) = try await Self.exchange(
+      clock: clock, timeout: 60, cutoff: clock.now() + 30
+    ) { _, _ in
+      clock.jump(by: 31)
+      errno = ENOBUFS
+      return -1
+    }
+    #expect(reports == 1)
+    #expect(throws: UDPExchangeFailure.sendFailed(errno: ENOBUFS)) { try outcome.get() }
+  }
+
+  @Test(
+    "An exchange whose own timeout was the earlier bound never reports the cutoff, however late")
+  func ownTimeoutBoundIsNotACutoff() async throws {
+    let clock = ManualClock()
+    // Own timeout 2 s, cutoff 2.1 s: the timeout bounds the exchange. The request leaves, and the
+    // clock reads 2.2 s by the time the timeout's handler runs.
+    let (reports, outcome) = try await Self.exchange(
+      clock: clock, timeout: 2, cutoff: clock.now() + 2.1
+    ) { _, bytes in
+      clock.jump(by: 2.2)
+      return bytes.count
+    }
+    #expect(reports == 0)
+    #expect(throws: UDPExchangeFailure.timedOut) { try outcome.get() }
+  }
+
   @Test("A STUN sweep that failed in time is not a timeout, however late it is decided")
   func inTimeSTUNFailureIsNotATimeout() async throws {
     let refusing = try RefusingUDPPort()

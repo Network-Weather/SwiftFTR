@@ -203,6 +203,7 @@ final class UDPExchange: @unchecked Sendable {
 
   private let fd: Int32
   private let cutoffEnded: (@Sendable () -> Void)?
+  private let cutoffBinds: Bool
   private let request: [UInt8]
   /// The per-exchange timeout, on Dispatch's clock.
   private let deadline: DispatchTime
@@ -264,6 +265,9 @@ final class UDPExchange: @unchecked Sendable {
     self.deadline = DispatchTime(
       uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds + nanoseconds)
     self.cutoff = cutoff
+    // Decided once, as the exchange is armed: the cutoff bounds it only if it comes before the
+    // exchange's own end.
+    self.cutoffBinds = cutoff.map { $0 < clock.now() + timeout } ?? false
     self.clock = clock
     self.wakeAtCutoff = wakeAtCutoff
   }
@@ -313,7 +317,7 @@ final class UDPExchange: @unchecked Sendable {
 
     let timer = DispatchSource.makeTimerSource(queue: queue)
     timer.schedule(deadline: deadline)
-    timer.setEventHandler { self.deadlinePassed() }
+    timer.setEventHandler { self.deadlinePassed(cutoff: self.cutoffBinds) }
     deadlineTimer = timer
     timer.activate()
 
@@ -322,7 +326,7 @@ final class UDPExchange: @unchecked Sendable {
       cutoffWake = Task {
         await clock.sleep(until: cutoff)
         if Task.isCancelled { return }
-        self.queue.async { self.deadlinePassed() }
+        self.queue.async { self.deadlinePassed(cutoff: self.cutoffBinds) }
       }
     }
 
@@ -336,7 +340,7 @@ final class UDPExchange: @unchecked Sendable {
       // missing reply, which is not evidence about the peer.
       let attemptStarted = DispatchTime.now()
       guard attemptStarted < deadline, beforeCutoff() else {
-        deadlinePassed()
+        limitReached(ownPassed: attemptStarted >= deadline)
         return
       }
       let sent = request.withUnsafeBytes { sendDatagram(fd, $0) }
@@ -353,8 +357,9 @@ final class UDPExchange: @unchecked Sendable {
       }
       let code = errno
       lastSendErrno = code
-      guard DispatchTime.now() < deadline, beforeCutoff() else {
-        finish(.failure(UDPExchangeFailure.sendFailed(errno: code)))
+      let checked = DispatchTime.now()
+      guard checked < deadline, beforeCutoff() else {
+        limitReached(ownPassed: checked >= deadline)
         return
       }
       switch code {
@@ -423,7 +428,7 @@ final class UDPExchange: @unchecked Sendable {
       // Whatever arrived, it arrived too late if the deadline has passed and the timer simply
       // has not run yet.
       guard receivedAt <= deadline, receivedInTime else {
-        deadlinePassed()
+        limitReached(ownPassed: receivedAt > deadline)
         return
       }
 
@@ -454,9 +459,15 @@ final class UDPExchange: @unchecked Sendable {
     }
   }
 
-  private func deadlinePassed() {
-    // Recorded as the exchange ends: whether its cutoff, rather than its own timeout, ended it.
-    if !finished, !beforeCutoff() { cutoffEnded?() }
+  /// Ends the exchange at a limit a check found passed: the cutoff alone, or the exchange's own
+  /// end too, in which case the bound fixed at arming says which ended it.
+  private func limitReached(ownPassed: Bool) {
+    deadlinePassed(cutoff: ownPassed ? cutoffBinds : true)
+  }
+
+  /// Ends the exchange without a reply; `cutoff` says whether the caller's cutoff ended it.
+  private func deadlinePassed(cutoff: Bool) {
+    if !finished, cutoff { cutoffEnded?() }
     let failure: UDPExchangeFailure =
       sentAt == nil ? .sendFailed(errno: lastSendErrno) : .timedOut
     finish(.failure(failure))

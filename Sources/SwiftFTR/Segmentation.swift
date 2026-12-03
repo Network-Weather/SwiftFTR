@@ -89,6 +89,11 @@ public struct ClassifiedTrace: Sendable, Codable {
   /// complete either way; what that phase and the phases after it would have added (hostnames,
   /// the public address, ASN data) is missing unless it was already known. A reader from before
   /// 0.19 ignores this field.
+  ///
+  /// The phase is decided on the monotonic clock as each wait is armed and as each question is
+  /// admitted. A process suspended across the deadline (a system sleep, a debugger stop) resumes
+  /// with the deadline already passed, and the cut is then attributed to the first phase that
+  /// observes it, which may not be the phase that was running when the deadline came.
   public let deadlineExceededPhase: TracePhase?
 
   public init(
