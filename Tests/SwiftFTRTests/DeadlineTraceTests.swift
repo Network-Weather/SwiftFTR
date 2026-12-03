@@ -625,9 +625,9 @@ struct DeadlineTraceTests {
   @Test("The cutoff's wake-up reports the cutoff while the exchange's own timeout has time left")
   func cutoffWakeBeforeOwnTimeout() async throws {
     let clock = ManualClock()
-    // As over a system sleep: the cutoff passes while the own timeout, on uptime, has time left.
+    // Own 2 s binds at arming; as over a sleep, the 2.1 s cutoff passes while uptime has time left.
     let (reports, outcome) = try await Self.exchange(
-      clock: clock, timeout: 60, cutoff: clock.now() + 2.1, wake: true
+      clock: clock, timeout: 2, cutoff: clock.now() + 2.1, wake: true
     ) { _, bytes in
       clock.jump(by: 2.2)
       return bytes.count
