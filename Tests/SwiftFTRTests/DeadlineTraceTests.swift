@@ -256,9 +256,12 @@ struct DeadlineTraceTests {
       let result = try await Self.finish(trace).get()
       #expect(result.deadlineExceededPhase == .publicIP && result.publicIP == nil)
     } else {
-      // A caller's resolver is raced on the continuous clock, so this clock runs with real time:
-      // the first probe moves it to 8 s before the deadline, ample to reach the question.
-      let clock = MovableClock()
+      // A caller's resolver is raced on the continuous clock. Reads 1-5 (deadline, resolution
+      // cutoff, handoff, the question's check and cutoff) see 30 s left; read 6, the time left
+      // the request's deadline is built from, sees 3 s, so only that much real time passes before
+      // the race ends, and none of it is probing.
+      let clock = ManualClock()
+      clock.jump(by: 27, atRead: 6)
       let gate = StallGate()
       defer { gate.open() }
       let resolver = ScriptedPublicIPResolver(
@@ -267,7 +270,7 @@ struct DeadlineTraceTests {
         Self.start(
           Self.tracer(
             Self.config(total: 30, noReverseDNS: true, publicIPResolver: .custom(resolver))),
-          on: network, clock: clock.now, send: Self.send(network) { clock.jump(by: 22) })
+          on: network, clock: clock.now, host: "127.0.0.1")
       ).get()
       #expect(resolver.asked.value == 1)
       #expect(result.deadlineExceededPhase == .publicIP && result.publicIP == nil)
