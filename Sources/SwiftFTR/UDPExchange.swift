@@ -326,7 +326,7 @@ final class UDPExchange: @unchecked Sendable {
       cutoffWake = Task {
         await clock.sleep(until: cutoff)
         if Task.isCancelled { return }
-        self.queue.async { self.deadlinePassed(cutoff: self.cutoffBinds) }
+        self.queue.async { self.limitReached(ownPassed: DispatchTime.now() >= self.deadline) }
       }
     }
 
@@ -357,6 +357,11 @@ final class UDPExchange: @unchecked Sendable {
       }
       let code = errno
       lastSendErrno = code
+      // A send error that no retry can cure ends the exchange as itself, whatever the time.
+      guard [EINTR, EAGAIN, EWOULDBLOCK, ENOBUFS].contains(code) else {
+        finish(.failure(UDPExchangeFailure.sendFailed(errno: code)))
+        return
+      }
       let checked = DispatchTime.now()
       guard checked < deadline, beforeCutoff() else {
         limitReached(ownPassed: checked >= deadline)

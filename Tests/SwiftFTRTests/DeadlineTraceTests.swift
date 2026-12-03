@@ -28,14 +28,12 @@ final class ManualClock: @unchecked Sendable {
   }
 }
 
-/// The overall deadline of `traceClassified`, against ``FakeICMPNetwork`` (two hops, both
-/// 127.0.0.1) on a clock only the test moves, under a 20 s watchdog with every hold at 60 s.
+/// `traceClassified`'s overall deadline, on a clock only the test moves; 20 s watchdog, 60 s holds.
 @Suite("Deadline for classified traces")
 struct DeadlineTraceTests {
   static let watchdog: TimeInterval = 20
 
-  /// A reverse-DNS cache that holds lookups of `gated` addresses at a gate (ignoring
-  /// cancellation), answers `names` at once, and counts each address it is asked.
+  /// Reverse DNS that holds `gated` addresses at a gate, answers `names`, and counts each ask.
   final class PTR: @unchecked Sendable {
     let gate = StallGate()
     let gated: Set<String>
@@ -60,8 +58,7 @@ struct DeadlineTraceTests {
     func count(_ address: String) -> Int { lock.withLock { asked[address, default: 0] } }
   }
 
-  /// An ASN resolver the test scripts: it may hold at a gate (ignoring cancellation), or move the
-  /// clock before it answers; it counts its calls.
+  /// A scripted ASN resolver: it may hold at a gate or move the clock first; it counts calls.
   final class ScriptedASN: ASNResolver, @unchecked Sendable {
     let answers: [String: ASNInfo]
     let gate: StallGate?
@@ -100,8 +97,7 @@ struct DeadlineTraceTests {
       publicIPCache: testPublicIPCache(seed))
   }
 
-  /// Starts one classified trace through `network` on `clock`, with `resolve` in place of the
-  /// network's own resolution when given.
+  /// Starts one classified trace through `network` on `clock`, `resolve` replacing resolution.
   static func start(
     _ tracer: SwiftFTR, on network: FakeICMPNetwork, clock: @escaping @Sendable () -> TimeInterval,
     asn: ASNResolver = EmptyASNResolver(), resolve: TestSeams.ResolveHost? = nil,
@@ -183,8 +179,7 @@ struct DeadlineTraceTests {
 
   @Test("No probe starts once the deadline has passed; a burst already started is never cut")
   func probingNeverCut() async throws {
-    // Passed at the handoff: nothing is opened or sent. A literal resolves without waiting; the
-    // clock passes the deadline at read 2 (resolution's cutoff), before the handoff's read.
+    // Passed at the handoff (read 2 moves the clock; a literal needs no lookup): nothing sent.
     let clock = ManualClock()
     clock.jump(by: 31, atRead: 2)
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
@@ -283,10 +278,8 @@ struct DeadlineTraceTests {
       let result = try await Self.finish(trace).get()
       #expect(result.deadlineExceededPhase == .publicIP && result.publicIP == nil)
     } else {
-      // A caller's resolver is raced on the continuous clock. Reads 1-6 (deadline, resolution
-      // cutoff, handoff, burst start, the question's check and cutoff) see 30 s left; read 7, the
-      // time left the request's deadline is built from, sees 3 s, so only that much real time
-      // passes before the race ends, and none of it is probing.
+      // Raced on the continuous clock: reads 1-6 see 30 s left; read 7 (the time left the
+      // request's deadline is built from) sees 3 s, so only that much real time passes.
       let clock = ManualClock()
       clock.jump(by: 27, atRead: 7)
       let gate = StallGate()
@@ -353,8 +346,7 @@ struct DeadlineTraceTests {
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
     defer { network.stop() }
     let resolver = ScriptedPublicIPResolver(.answer(PublicIPResolverTests.observation("9.9.9.9")))
-    // The deadline passes as the burst starts; probing runs on, then nothing is known and the
-    // question would have been asked.
+    // The deadline passes as the burst starts; then nothing is known, so the question is cut.
     let result = try await Self.finish(
       Self.start(
         Self.tracer(
@@ -373,8 +365,7 @@ struct DeadlineTraceTests {
     arguments: InTimeQuestion.allCases)
   func inTimePublicIPMissIsNotACut(_ question: InTimeQuestion) async throws {
     let clock = ManualClock()
-    // Reads 1-7 (deadline, resolution cutoff, handoff, burst start, the question's check, cutoff
-    // and time left) see time left; the clock passes the deadline at read 8, after the question.
+    // Reads 1-7 see time left; the clock passes the deadline at read 8, after the question.
     clock.jump(by: 31, atRead: 8)
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
     defer { network.stop() }
@@ -444,8 +435,7 @@ struct DeadlineTraceTests {
     let deadline = clock.now() + 1
     let address = fixture.address
     let expired = OSAllocatedUnfairLock(initialState: false)
-    // Each query's own timeout (60 s, on Dispatch's clock) is far past the deadline, so only the
-    // deadline can end the silent one.
+    // Each query's own 60 s timeout is far past the deadline: only the deadline ends one.
     let lookup = Task {
       try await fixture.bind(MovableClock()) {
         try await TestSeams.$monotonicClock.withValue(clock.now) {
@@ -456,8 +446,7 @@ struct DeadlineTraceTests {
         }
       }
     }
-    // The silent query (the name's, once the origin is answered; else the origin's) has reached
-    // the server.
+    // The silent query (the name's if the origin answers, else the origin's) has arrived.
     #expect(
       await eventually(within: Self.watchdog) {
         (originAnswers ? fixture.nameQueries.value : fixture.originQueries.value) > 0
@@ -485,8 +474,7 @@ struct DeadlineTraceTests {
     }
     let address = try #require(missing, "every candidate address is in the database")
     let clock = ManualClock()
-    // Read 1 takes the deadline and read 2 the cutoff; a third read, after the lookup completed,
-    // would find the deadline passed. Inside the 1.5 s budget, so the overall deadline binds.
+    // Reads 1-2 (deadline, cutoff) see time left; a read after the lookup would see it passed.
     clock.jump(by: 2, atRead: 3)
     let deadline = TraceDeadline(
       instant: clock.now() + 1, clock: DiscoveryClock(now: clock.now, slice: 0.01))
@@ -582,16 +570,15 @@ struct DeadlineTraceTests {
     #expect(throws: NoSuchHost.self) { try outcome.get() }
   }
 
-  /// One exchange on `clock` with `send` in place of the system call and no cutoff wake-up, so
-  /// only the path under test can end it; the number of cutoff reports, and the outcome.
+  /// One exchange on `clock` with `send` (cutoff wake-up only if `wake`): reports and outcome.
   static func exchange(
-    clock: ManualClock, timeout: TimeInterval, cutoff: TimeInterval,
+    clock: ManualClock, timeout: TimeInterval, cutoff: TimeInterval, wake: Bool = false,
     send: @escaping TestSeams.SendDatagram
   ) async throws -> (reports: Int, outcome: Result<UDPExchangeReply, Error>) {
     let reported = FaultCounter()
     let outcome = try await measure(within: Self.watchdog) {
       await TestSeams.$monotonicClock.withValue(clock.now) {
-        await TestSeams.$skipCutoffWake.withValue(true) {
+        await TestSeams.$skipCutoffWake.withValue(!wake) {
           await TestSeams.$sendDatagram.withValue(send) {
             await resultOf {
               try await UDPExchange.perform(
@@ -624,8 +611,7 @@ struct DeadlineTraceTests {
     "An exchange whose own timeout was the earlier bound never reports the cutoff, however late")
   func ownTimeoutBoundIsNotACutoff() async throws {
     let clock = ManualClock()
-    // Own timeout 2 s, cutoff 2.1 s: the timeout bounds the exchange. The request leaves, and the
-    // clock reads 2.2 s by the time the timeout's handler runs.
+    // Own timeout 2 s binds, cutoff 2.1 s; the clock reads 2.2 s when the timeout's handler runs.
     let (reports, outcome) = try await Self.exchange(
       clock: clock, timeout: 2, cutoff: clock.now() + 2.1
     ) { _, bytes in
@@ -634,6 +620,34 @@ struct DeadlineTraceTests {
     }
     #expect(reports == 0)
     #expect(throws: UDPExchangeFailure.timedOut) { try outcome.get() }
+  }
+
+  @Test("The cutoff's wake-up reports the cutoff while the exchange's own timeout has time left")
+  func cutoffWakeBeforeOwnTimeout() async throws {
+    let clock = ManualClock()
+    // As over a system sleep: the cutoff passes while the own timeout, on uptime, has time left.
+    let (reports, outcome) = try await Self.exchange(
+      clock: clock, timeout: 60, cutoff: clock.now() + 2.1, wake: true
+    ) { _, bytes in
+      clock.jump(by: 2.2)
+      return bytes.count
+    }
+    #expect(reports == 1)
+    #expect(throws: UDPExchangeFailure.timedOut) { try outcome.get() }
+  }
+
+  @Test("A send error no retry can cure is that failure, never the cutoff")
+  func terminalSendErrorIsNotACutoff() async throws {
+    let clock = ManualClock()
+    let (reports, outcome) = try await Self.exchange(
+      clock: clock, timeout: 60, cutoff: clock.now() + 30
+    ) { _, _ in
+      clock.jump(by: 31)
+      errno = ENETUNREACH
+      return -1
+    }
+    #expect(reports == 0)
+    #expect(throws: UDPExchangeFailure.sendFailed(errno: ENETUNREACH)) { try outcome.get() }
   }
 
   @Test("A STUN sweep that failed in time is not a timeout, however late it is decided")
@@ -667,8 +681,7 @@ struct DeadlineTraceTests {
     let refusing = try RefusingUDPPort()
     let clock = ManualClock()
     let deadline = clock.now() + 30
-    // The refusing server (listed last) fails in time; then the clock passes the deadline, which
-    // ends the silent server's exchange while it is still unanswered.
+    // The refusing server (last) fails in time; then the deadline ends the silent one's wait.
     let failed: @Sendable (Int) -> Void = { index in if index == 1 { clock.jump(by: 31) } }
     let servers: TestSeams.STUNServers = { _ in
       [("127.0.0.1", silent.port), ("127.0.0.1", refusing.port)]
@@ -753,8 +766,7 @@ struct DeadlineTraceTests {
     #expect(heldResult.names.isEmpty && !heldResult.cut)
     let freshResult = await cache.batchLookup([fresh], until: passed)
     #expect(freshResult.names.isEmpty && freshResult.cut)
-    // Time left at admission (read 1), none by the time the wait starts (read 2): the held-off
-    // address, which would not have been asked anyway, is still not a cut.
+    // Time left at admission (read 1), none when the wait starts (read 2): still not a cut.
     let late = ManualClock()
     late.jump(by: 31, atRead: 2)
     let passing = TraceDeadline(instant: 1_030, clock: DiscoveryClock(now: late.now, slice: 0.01))
@@ -988,8 +1000,7 @@ struct DeadlineTraceTests {
   }
 }
 
-/// Answers `heldAddress` through `held` and everything else through `base`, as two separate
-/// lookups, so one can finish while the other is held.
+/// `heldAddress` through `held`, the rest through `base`: two lookups, one can be held.
 struct RoutingASN: ASNResolver {
   let base: ASNResolver
   let held: ASNResolver
