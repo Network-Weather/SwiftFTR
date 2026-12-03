@@ -364,12 +364,15 @@ struct LibraryPublicIPResolverTests {
         await TestSeams.$monotonicClock.withValue(clock.now) {
           await TestSeams.$blockingIOExecutor.withValue(executor) {
             await TestSeams.$stunServers.withValue(Self.named(["stun-a.test"])) {
-              await TestSeams.$resolveSTUNServer.withValue(lookups.seam) {
-                await resultOf {
-                  try await publicIPDiscovery(
-                    family: .v4, stunTimeout: Self.longSTUNTimeout, interface: "lo0",
-                    sourceIP: nil, enableLogging: false, budget: 3 * Self.watchdog,
-                    requirePublic: false)
+              // The name lookup's own limit is past the budget, so the deadline ends its wait.
+              await TestSeams.$stunNameLookupLimit.withValue(10 * Self.watchdog) {
+                await TestSeams.$resolveSTUNServer.withValue(lookups.seam) {
+                  await resultOf {
+                    try await publicIPDiscovery(
+                      family: .v4, stunTimeout: Self.longSTUNTimeout, interface: "lo0",
+                      sourceIP: nil, enableLogging: false, budget: 3 * Self.watchdog,
+                      requirePublic: false)
+                  }
                 }
               }
             }

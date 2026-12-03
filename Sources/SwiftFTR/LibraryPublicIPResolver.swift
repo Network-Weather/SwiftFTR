@@ -122,8 +122,7 @@ func publicIPDiscovery(
     } catch {
       outcome = .failure(error)
     }
-    let found = try publicIPDiscoveryOutcome(
-      outcome, now: clock.now(), deadline: deadline ?? .infinity, cancelled: Task.isCancelled)
+    let found = try publicIPDiscoveryOutcome(outcome, cancelled: Task.isCancelled)
     return PublicIPObservation(address: found.ip, family: family, source: .stun)
   }
 
@@ -150,7 +149,6 @@ func publicIPDiscovery(
     } catch {
       first = .failure(error)
     }
-    return try publicIPDiscoveryOutcome(
-      first, now: clock.now(), deadline: deadline, cancelled: Task.isCancelled)
+    return try publicIPDiscoveryOutcome(first, cancelled: Task.isCancelled)
   }
 }

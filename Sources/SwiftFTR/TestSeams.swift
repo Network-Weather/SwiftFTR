@@ -167,4 +167,7 @@ enum TestSeams {
   /// it decides between a cancellation, the deadline and the outcome, so a test can record a
   /// cancellation after the deadline has passed but before that decision.
   @TaskLocal static var beforeClassifiedCommit: (@Sendable () async -> Void)?
+
+  /// Awaited by a shared ASN work's waiter once its wait is decided, before it reads the work.
+  @TaskLocal static var afterASNWaitDecided: (@Sendable () async -> Void)?
 }

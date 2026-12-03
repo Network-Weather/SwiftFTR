@@ -125,7 +125,8 @@ private func exchangeDNSQuery(
   cutoff: TimeInterval? = nil,
   interface: String?,
   sourceIP: String?,
-  serverPort: UInt16? = nil
+  serverPort: UInt16? = nil,
+  cutoffEnded: (@Sendable () -> Void)? = nil
 ) async throws -> DNSReply {
   try _validateDNSTimeout(timeout)
   let encodedQuery = try _encodeQName(query)
@@ -138,7 +139,7 @@ private func exchangeDNSQuery(
   let reply = try await UDPExchange.perform(
     family: family, request: request, timeout: timeout, cutoff: cutoff,
     receiveCapacity: dnsReceiveCapacity,
-    accepts: { DNSClient.isAddressed(to: request, $0) },
+    accepts: { DNSClient.isAddressed(to: request, $0) }, cutoffEnded: cutoffEnded,
     configure: { fd in
       try bindDNSSocket(fd, family: family, interface: interface, sourceIP: sourceIP)
       // A connected UDP socket only receives responses from this DNS server and port.
@@ -182,13 +183,14 @@ private func runDNSQuery(
   cutoff: TimeInterval? = nil,
   interface: String?,
   sourceIP: String?,
-  serverPort: UInt16? = nil
+  serverPort: UInt16? = nil,
+  cutoffEnded: (@Sendable () -> Void)? = nil
 ) async throws -> (answers: [DNSClient.Answer], rtt: TimeInterval) {
   let reply: DNSReply
   do {
     reply = try await exchangeDNSQuery(
       server: server, query: query, queryType: queryType, timeout: timeout, cutoff: cutoff,
-      interface: interface, sourceIP: sourceIP, serverPort: serverPort)
+      interface: interface, sourceIP: sourceIP, serverPort: serverPort, cutoffEnded: cutoffEnded)
   } catch let failure as UDPExchangeFailure {
     throw dnsError(for: failure)
   } catch let failure as DNSConnectFailure {
@@ -1994,19 +1996,16 @@ struct DNSClient {
         ASNDeadlineReport.note()
         return nil
       }
-      // Whether the cutoff, not this server's own `timeout`, is the earlier end of its exchange.
-      let cutoffBinds = cutoff.map { $0 <= clock.now() + timeout } ?? false
-      do {
-        // After cancellation each remaining attempt throws before it opens a socket.
-        let answers = try await runDNSQuery(
-          server: server, query: name, queryType: DNSRecordType.txt.rawValue, timeout: timeout,
-          cutoff: cutoff, interface: nil, sourceIP: nil
-        ).answers
-        if let strings = txtStrings(from: answers) { return strings }
-      } catch DNSError.timeout where cutoffBinds {
-        // The cutoff ended this exchange.
-        ASNDeadlineReport.note()
-      } catch {}
+      // The exchange records it if the cutoff, not its own `timeout`, ended it; captured here,
+      // since the exchange's queue cannot see task-locals.
+      let report = ASNDeadlineReport.expired
+      // After cancellation each remaining attempt throws before it opens a socket.
+      let answers = try? await runDNSQuery(
+        server: server, query: name, queryType: DNSRecordType.txt.rawValue, timeout: timeout,
+        cutoff: cutoff, interface: nil, sourceIP: nil,
+        cutoffEnded: { report?.withLock { $0 = true } }
+      ).answers
+      if let answers, let strings = txtStrings(from: answers) { return strings }
     }
     return nil
   }

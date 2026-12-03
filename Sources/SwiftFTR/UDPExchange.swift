@@ -122,6 +122,7 @@ final class UDPExchange: @unchecked Sendable {
     cutoff: TimeInterval? = nil,
     receiveCapacity: Int,
     accepts: (@Sendable (ArraySlice<UInt8>) -> Bool)? = nil,
+    cutoffEnded: (@Sendable () -> Void)? = nil,
     configure: (Int32) throws -> Void
   ) async throws -> UDPExchangeReply {
     try Task.checkCancellation()
@@ -129,7 +130,8 @@ final class UDPExchange: @unchecked Sendable {
     guard fd >= 0 else { throw UDPExchangeFailure.socketCreationFailed(errno: errno) }
     return try await perform(
       adopting: fd, request: request, timeout: timeout, cutoff: cutoff,
-      receiveCapacity: receiveCapacity, accepts: accepts, configure: configure)
+      receiveCapacity: receiveCapacity, accepts: accepts, cutoffEnded: cutoffEnded,
+      configure: configure)
   }
 
   /// ``perform(family:request:timeout:cutoff:receiveCapacity:accepts:configure:)`` on `fd`, a UDP socket
@@ -144,6 +146,8 @@ final class UDPExchange: @unchecked Sendable {
   ///     counted on Dispatch's clock from the end of setup.
   ///   - send: The datagram send in place of `TestSeams.sendDatagram` and the system call, or
   ///     `nil` for those.
+  ///   - cutoffEnded: Called, on the exchange's queue, when the exchange ends without a reply and
+  ///     `cutoff` has passed as it ends: the cutoff, not `timeout`, ended it.
   static func perform(
     adopting fd: Int32,
     request: [UInt8],
@@ -152,6 +156,7 @@ final class UDPExchange: @unchecked Sendable {
     receiveCapacity: Int,
     accepts: (@Sendable (ArraySlice<UInt8>) -> Bool)? = nil,
     send: TestSeams.SendDatagram? = nil,
+    cutoffEnded: (@Sendable () -> Void)? = nil,
     configure: (Int32) throws -> Void
   ) async throws -> UDPExchangeReply {
     // Read on the async side: the dispatch queue that runs the exchange cannot see task-locals.
@@ -186,7 +191,7 @@ final class UDPExchange: @unchecked Sendable {
       wakeAtCutoff: wakeAtCutoff,
       receiveCapacity: receiveCapacity,
       accepts: accepts, sendDatagram: sendDatagram, receiveDatagram: receiveDatagram,
-      closeDescriptor: closeDescriptor)
+      closeDescriptor: closeDescriptor, cutoffEnded: cutoffEnded)
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         exchange.start(continuation)
@@ -197,6 +202,7 @@ final class UDPExchange: @unchecked Sendable {
   }
 
   private let fd: Int32
+  private let cutoffEnded: (@Sendable () -> Void)?
   private let request: [UInt8]
   /// The per-exchange timeout, on Dispatch's clock.
   private let deadline: DispatchTime
@@ -242,8 +248,10 @@ final class UDPExchange: @unchecked Sendable {
     accepts: (@Sendable (ArraySlice<UInt8>) -> Bool)?,
     sendDatagram: @escaping TestSeams.SendDatagram,
     receiveDatagram: @escaping TestSeams.ReceiveDatagram,
-    closeDescriptor: @escaping TestSeams.CloseDescriptor
+    closeDescriptor: @escaping TestSeams.CloseDescriptor,
+    cutoffEnded: (@Sendable () -> Void)?
   ) {
+    self.cutoffEnded = cutoffEnded
     self.fd = fd
     self.request = request
     self.accepts = accepts
@@ -447,6 +455,8 @@ final class UDPExchange: @unchecked Sendable {
   }
 
   private func deadlinePassed() {
+    // Recorded as the exchange ends: whether its cutoff, rather than its own timeout, ended it.
+    if !finished, !beforeCutoff() { cutoffEnded?() }
     let failure: UDPExchangeFailure =
       sentAt == nil ? .sendFailed(errno: lastSendErrno) : .timedOut
     finish(.failure(failure))

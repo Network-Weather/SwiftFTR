@@ -49,6 +49,9 @@ func asnDeadline(_ timeout: TimeInterval) -> TimeInterval {
   DiscoveryClock.current.now() + timeout
 }
 
+/// What ended a wait on shared work: the work, the waiter's deadline, or its cancellation.
+enum SharedWaitEnd: Sendable { case ended, deadline, cancelled }
+
 /// Work run once and shared by any number of waiters (a cache flight, a database load).
 ///
 /// The work runs in a task of its own, which inherits the starting caller's task-local values but
@@ -119,17 +122,34 @@ final class SharedASNWork<Value: Sendable>: @unchecked Sendable {
     -> Snapshot
   {
     let clock = DiscoveryClock.current
-    if !hasEnded, !clock.hasPassed(deadline) {
-      await withTaskGroup(of: Void.self) { group in
-        group.addTask { await self.waitForEnd(forwardingTo: forward) }
-        if let deadline { group.addTask { await clock.sleep(until: deadline) } }
-        await group.next()
-        group.cancelAll()
+    // Which event ended the wait, recorded by the child that won, as it won.
+    var end = SharedWaitEnd.ended
+    if !hasEnded {
+      if clock.hasPassed(deadline) {
+        end = .deadline
+      } else {
+        end = await withTaskGroup(of: SharedWaitEnd.self) { group in
+          group.addTask {
+            await self.waitForEnd(forwardingTo: forward)
+            return Task.isCancelled ? .cancelled : .ended
+          }
+          if let deadline {
+            group.addTask {
+              await clock.sleep(until: deadline)
+              if Task.isCancelled { return .cancelled }
+              return self.hasEnded ? .ended : .deadline
+            }
+          }
+          let first = await group.next() ?? .ended
+          group.cancelAll()
+          return first
+        }
       }
     }
+    if let afterDecided = TestSeams.afterASNWaitDecided { await afterDecided() }
     let snapshot = lock.withLock { Snapshot(answers: answers, outcome: outcome) }
-    // Not ended, and not left for a cancellation: the deadline ended this wait.
-    if snapshot.outcome == nil, deadline != nil, !Task.isCancelled { ASNDeadlineReport.note() }
+    // The deadline won while the work was unfinished: whatever has happened since.
+    if end == .deadline { ASNDeadlineReport.note() }
     forward?(snapshot.answers)
     return snapshot
   }
