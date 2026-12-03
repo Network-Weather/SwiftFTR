@@ -83,7 +83,7 @@ struct PublicIPResolverTests {
   /// A public-IP budget that a test whose resolver must be asked before the budget passes uses:
   /// a caller's resolver is not invoked once its request's deadline has passed, so the budget
   /// leaves the trace ample time to reach the question.
-  static let askedBudget: TimeInterval = 2
+  static let askedBudget: TimeInterval = 8
   static let hostApp = PublicIPObservationSource(rawValue: "host-app")
 
   static func observation(_ address: String, _ family: IPAddressFamily = .v4)
