@@ -57,13 +57,13 @@ a network that drops mid-operation, a peer that accepts and then goes silent.
   interval, one probe lookup let through (one at a time, with others still suppressed while it
   is in flight); an answer or "no such record" from it closing the breaker, and a timeout
   re-arming the interval, perhaps with backoff; and tests on an injected clock for each.
-- **A tripwire that keeps the offline selection offline**: nothing stops a new test from reaching
-  the network with `SKIP_NETWORK_TESTS=1` set (the #92 sweep found 20 that did). A test-only flag
-  in `TestSeams`, set when that variable is, would make the real forward resolver, ICMP socket,
-  public-IP discovery, reverse-DNS daemon query, DNS send and URLSession paths record a test issue when
-  entered without a substitute. It needs a check on each real path in `Sources/`, so it waits for a
-  release that may touch them. Running the suite under `sandbox-exec` with outbound network denied
-  catches only leaks whose test then fails: 2 of the 20.
+- **A per-path tripwire for the offline selection**: CI runs the offline selection in a sandbox
+  that kills the test process on outbound traffic that is not loopback (`Scripts/offline-test.sh`).
+  That does not name the test that reached out, and it does not see lookups the system DNS daemon
+  makes for the process (forward resolution, reverse-DNS daemon queries). A test-only check on
+  each real path in `Sources/` would cover both. A design review found it must also follow test
+  helpers that run library code on their own threads and test stand-ins that forward to the real
+  call, and must make a refusal fail the test independently of how the library handles the error.
 
 ### Stream enrichment to the caller as it is learned
 **Goal**: a caller sees each fact when the library learns it, not when the slowest lookup ends (David, 2026-11-24: "Ideally we are streaming results so the client gets things as we learn them."). ASN numbers, AS names, hostnames and the public address each arrive on their own schedule; today a classified trace returns them together.

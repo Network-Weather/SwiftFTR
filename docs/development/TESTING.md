@@ -93,7 +93,11 @@ open coverage-report/index.html
 
 1. **Format lint** - `swift format lint --strict -r Sources Tests`
 2. **Builds** - debug and release
-3. **Offline tests** - `swift test -c debug` with `SKIP_NETWORK_TESTS=1 PTR_SKIP_STUN=1`
+3. **Offline tests** - `Scripts/offline-test.sh`: the offline selection
+   (`SKIP_NETWORK_TESTS=1 PTR_SKIP_STUN=1`) inside a sandbox (`Scripts/offline.sb`) that kills
+   the test process on any outbound traffic that is not loopback, so a test that reaches the
+   network fails the run. The script first checks that the sandbox does kill a remote attempt
+   and does allow loopback. Not covered: lookups the system DNS daemon makes for the process
 4. **External consumers** - builds `IntegrationPackage` and `TestLibraryUsage`
 5. **Documentation** - DocC with `--warnings-as-errors`
 

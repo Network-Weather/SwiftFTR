@@ -27,6 +27,10 @@ All four jobs run on GitHub-hosted `macos-15`; `macos`, `docs` and `api` wait fo
 - `PTR_SKIP_STUN=1` - Skip the public-IP integration-test subset using the legacy gate
 - `SKIP_NETWORK_TESTS=1` - Skip the remaining live-network tests; CI sets both variables
 
+The test step runs `Scripts/offline-test.sh`, which sets both variables and runs the suite inside
+a sandbox (`Scripts/offline.sb`) that kills the test process on any outbound traffic that is not
+loopback.
+
 ### 2. Release (`release.yml`)
 **Triggers:**
 - Automatic: Push tags matching `v*` (e.g., `v0.7.0`)
