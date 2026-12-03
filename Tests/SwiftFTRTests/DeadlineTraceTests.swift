@@ -211,6 +211,33 @@ struct DeadlineTraceTests {
     #expect(reference.deadlineExceededPhase == nil)
   }
 
+  @Test("A deadline that passes during socket setup sends no probe")
+  func noBurstAfterSetupOutlastsDeadline() async throws {
+    let clock = ManualClock()
+    let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
+    defer { network.stop() }
+    // Making the probe socket non-blocking is the last setup step; the deadline passes there.
+    let moved = Locked(false)
+    let fileControl: TestSeams.FileControl = { fd, command, argument in
+      if !moved.mutate({ was in
+        defer { was = true }
+        return was
+      }) {
+        clock.jump(by: 31)
+      }
+      return fcntl(fd, command, argument)
+    }
+    let sends = Locked(0)
+    let result = try await TestSeams.$fileControl.withValue(fileControl) {
+      try await Self.finish(
+        Self.start(
+          Self.tracer(Self.config(total: 30)), on: network, clock: clock.now,
+          send: Self.send(network, onSend: .max, counting: sends) {}, host: "127.0.0.1"))
+    }
+    #expect(Self.thrownPhase(result) == .resolution)
+    #expect(network.socketsOpened == 1 && sends.mutate { $0 } == 0)
+  }
+
   // MARK: Enrichment after probing
 
   @Test(
@@ -256,12 +283,12 @@ struct DeadlineTraceTests {
       let result = try await Self.finish(trace).get()
       #expect(result.deadlineExceededPhase == .publicIP && result.publicIP == nil)
     } else {
-      // A caller's resolver is raced on the continuous clock. Reads 1-5 (deadline, resolution
-      // cutoff, handoff, the question's check and cutoff) see 30 s left; read 6, the time left
-      // the request's deadline is built from, sees 3 s, so only that much real time passes before
-      // the race ends, and none of it is probing.
+      // A caller's resolver is raced on the continuous clock. Reads 1-6 (deadline, resolution
+      // cutoff, handoff, burst start, the question's check and cutoff) see 30 s left; read 7, the
+      // time left the request's deadline is built from, sees 3 s, so only that much real time
+      // passes before the race ends, and none of it is probing.
       let clock = ManualClock()
-      clock.jump(by: 27, atRead: 6)
+      clock.jump(by: 27, atRead: 7)
       let gate = StallGate()
       defer { gate.open() }
       let resolver = ScriptedPublicIPResolver(
@@ -346,9 +373,9 @@ struct DeadlineTraceTests {
     arguments: InTimeQuestion.allCases)
   func inTimePublicIPMissIsNotACut(_ question: InTimeQuestion) async throws {
     let clock = ManualClock()
-    // Reads 1-6 (deadline, resolution cutoff, handoff, the question's check, cutoff and time
-    // left) see time left; the clock passes the deadline at read 7, after the question ended.
-    clock.jump(by: 31, atRead: 7)
+    // Reads 1-7 (deadline, resolution cutoff, handoff, burst start, the question's check, cutoff
+    // and time left) see time left; the clock passes the deadline at read 8, after the question.
+    clock.jump(by: 31, atRead: 8)
     let network = try FakeICMPNetwork(script: pathScript(destinationTTL: 2))
     defer { network.stop() }
     let resolver = ScriptedPublicIPResolver(.answer(nil))
@@ -672,6 +699,13 @@ struct DeadlineTraceTests {
     #expect(heldResult.names.isEmpty && !heldResult.cut)
     let freshResult = await cache.batchLookup([fresh], until: passed)
     #expect(freshResult.names.isEmpty && freshResult.cut)
+    // Time left at admission (read 1), none by the time the wait starts (read 2): the held-off
+    // address, which would not have been asked anyway, is still not a cut.
+    let late = ManualClock()
+    late.jump(by: 31, atRead: 2)
+    let passing = TraceDeadline(instant: 1_030, clock: DiscoveryClock(now: late.now, slice: 0.01))
+    let lateResult = await cache.batchLookup([held], until: passing)
+    #expect(lateResult.names.isEmpty && !lateResult.cut)
   }
 
   enum CallerASN: String, CaseIterable, Sendable {

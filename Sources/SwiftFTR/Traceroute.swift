@@ -1072,6 +1072,8 @@ public actor SwiftFTR {
     if config.enableLogging {
       print("[SwiftFTR] Sending \(maxHops) probes...")
     }
+    // Checked again where the burst starts: socket setup may have outlasted the deadline.
+    if deadline?.hasPassed == true { throw TracerouteError.deadlineExceeded(phase: .resolution) }
     let sendRetryDeadline = monotonicNow() + traceBurstSendRetryBudget
     let unsentTTLs = try sendTraceBurst(
       sockfd: fd, resolved: resolved, identifier: identifier, maxHops: maxHops,

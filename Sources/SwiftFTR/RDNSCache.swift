@@ -295,8 +295,10 @@ actor RDNSCache {
       for ip in asked {
         names[ip] = await lookup(ip, admittedBy: admission, until: deadline)
       }
-      return (names, asked.contains { names[$0] == nil && refusedForDeadline($0) })
+      return (names, asked.contains { names[$0] == nil && wouldAsk($0) })
     }
+    // Decided at admission: only an address a lookup would query or join can leave the batch cut.
+    let askable = asked.filter(wouldAsk)
     // The answers live here rather than in the cache, which may be too small or too short-lived to
     // hold them, and only those that arrive before the instant are kept.
     let answers = BatchAnswers(deadline, observe: TestSeams.observeBatchAnswer)
@@ -316,13 +318,13 @@ actor RDNSCache {
     for ip in asked where names[ip] == nil { names[ip] = cachedHostname(ip) }
     // Cut if a lookup was still unfinished when the deadline won: one that returned in time, a
     // miss included, or whose answer is cached, is complete.
-    return (names, asked.contains { !returned.contains($0) && names[$0] == nil })
+    return (names, askable.contains { !returned.contains($0) && names[$0] == nil })
   }
 
-  /// Whether a lookup of `ip` past a deadline came back empty only because of the deadline: no
-  /// cached answer, and a query in flight to join or one that would have been started (the
-  /// address is neither held off nor suppressed), as ``lookup(_:admittedBy:until:)`` decides.
-  private func refusedForDeadline(_ ip: String) -> Bool {
+  /// Whether a lookup of `ip` would query or join now, as ``lookup(_:admittedBy:until:)`` decides
+  /// with time left: no cached answer, and a query in flight to join or one it would start (the
+  /// address is neither held off nor suppressed).
+  private func wouldAsk(_ ip: String) -> Bool {
     guard let key = ReverseDNSQuestion(address: ip)?.key else { return false }
     let now = self.now()
     if let entry = cache[key], now < entry.timestamp + ttl { return false }
