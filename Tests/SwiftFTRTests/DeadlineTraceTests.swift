@@ -555,6 +555,36 @@ struct DeadlineTraceTests {
     #expect(throws: STUNError.self) { try outcome.get() }
   }
 
+  @Test(
+    "A STUN sweep the deadline ended for one server is a timeout, though another failed in time")
+  func sweepCutForOneServerIsATimeout() async throws {
+    let silent = try LoopbackUDPResponder(accepts: DatagramFilter { _ in true }) { _ in nil }
+    defer { silent.stop() }
+    let refusing = try RefusingUDPPort()
+    let clock = ManualClock()
+    let deadline = clock.now() + 30
+    // The refusing server (listed last) fails in time; then the clock passes the deadline, which
+    // ends the silent server's exchange while it is still unanswered.
+    let failed: @Sendable (Int) -> Void = { index in if index == 1 { clock.jump(by: 31) } }
+    let servers: TestSeams.STUNServers = { _ in
+      [("127.0.0.1", silent.port), ("127.0.0.1", refusing.port)]
+    }
+    let outcome = try await measure(within: Self.watchdog) {
+      await TestSeams.$monotonicClock.withValue(clock.now) {
+        await TestSeams.$stunServers.withValue(servers) {
+          await TestSeams.$observeSTUNOutcome.withValue(failed) {
+            await resultOf {
+              try await publicIPDiscovery(
+                family: .v4, stunTimeout: 60, interface: nil, sourceIP: nil,
+                enableLogging: false, until: deadline, requirePublic: false)
+            }
+          }
+        }
+      }
+    }.0
+    #expect(throws: PublicIPDiscoveryTimeout.self) { try outcome.get() }
+  }
+
   @Test("A reverse-DNS wave whose lookups all finished in time is not cut by a late commit")
   func inTimeMissesAreNotACut() async throws {
     let (a, b) = ("192.0.2.20", "192.0.2.21")
