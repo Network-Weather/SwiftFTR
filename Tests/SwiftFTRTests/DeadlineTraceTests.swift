@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 
 @testable import SwiftFTR
 
@@ -491,6 +492,89 @@ struct DeadlineTraceTests {
     let (result, _) = try await measure(within: Self.watchdog) { try await lookup.value }
     #expect(result.answers?[address] == nil)
     #expect(!result.cut)
+  }
+
+  // MARK: The event that ended a wait
+
+  @Test("A shared-work wait the deadline won is a cut, even if the work ends before it is read")
+  func sharedWaitWinnerIsKept() async throws {
+    let gate = StallGate()
+    defer { gate.open() }
+    let work = SharedASNWork<Void> { _ in await gate.waitAsync(limit: 60) }
+    let clock = ManualClock()
+    let deadline = clock.now() + 1
+    let expired = OSAllocatedUnfairLock(initialState: false)
+    let once = Locked(false)
+    // Once the wait is decided, and before it reads the work: the work ends.
+    let afterDecided: @Sendable () async -> Void = {
+      guard
+        !once.mutate({ ran in
+          defer { ran = true }
+          return ran
+        })
+      else { return }
+      gate.open()
+      _ = await work.wait(until: nil)
+    }
+    let waiter = Task {
+      await TestSeams.$monotonicClock.withValue(clock.now) {
+        await TestSeams.$afterASNWaitDecided.withValue(afterDecided) {
+          await ASNDeadlineReport.$expired.withValue(expired) {
+            await work.wait(until: deadline)
+          }
+        }
+      }
+    }
+    #expect(await eventually(within: Self.watchdog) { work.waiterCount == 1 })
+    clock.jump(by: 2)
+    let (snapshot, _) = try await measure(within: Self.watchdog) { await waiter.value }
+    #expect(snapshot.outcome != nil, "the work had not ended before the read")
+    #expect(expired.withLock { $0 })
+  }
+
+  @Test("A STUN sweep that failed in time is not a timeout, however late it is decided")
+  func inTimeSTUNFailureIsNotATimeout() async throws {
+    let refusing = try RefusingUDPPort()
+    let clock = ManualClock()
+    let deadline = clock.now() + 30
+    // The attempt has failed in time (the port refused); only then does the clock pass.
+    let failed: @Sendable (Int) -> Void = { _ in clock.jump(by: 31) }
+    let outcome = try await measure(within: Self.watchdog) {
+      await TestSeams.$monotonicClock.withValue(clock.now) {
+        await TestSeams.$stunServers.withValue({ _ in [("127.0.0.1", refusing.port)] }) {
+          await TestSeams.$observeSTUNOutcome.withValue(failed) {
+            await resultOf {
+              try await publicIPDiscovery(
+                family: .v4, stunTimeout: 60, interface: nil, sourceIP: nil,
+                enableLogging: false, until: deadline, requirePublic: false)
+            }
+          }
+        }
+      }
+    }.0
+    #expect(throws: STUNError.self) { try outcome.get() }
+  }
+
+  @Test("A reverse-DNS wave whose lookups all finished in time is not cut by a late commit")
+  func inTimeMissesAreNotACut() async throws {
+    let (a, b) = ("192.0.2.20", "192.0.2.21")
+    let cache = RDNSCache(lookupDeadline: 60) { _, _ in .noSuchRecord }
+    let clock = ManualClock()
+    let deadline = TraceDeadline(
+      instant: clock.now() + 30, clock: DiscoveryClock(now: clock.now, slice: 0.01))
+    let recorded = FaultCounter()
+    // Both misses are recorded in time; the clock passes before the batch commits its end.
+    let observe: @Sendable (String) -> Void = { _ in
+      recorded.increment()
+      if recorded.value == 2 { clock.jump(by: 31) }
+    }
+    let result = try await measure(within: Self.watchdog) {
+      await TestSeams.$observeBatchAnswer.withValue(observe) {
+        await cache.batchLookup([a, b], until: deadline)
+      }
+    }.0
+    #expect(recorded.value == 2)
+    #expect(result.names.isEmpty && !result.cut)
   }
 
   enum BuiltIn: String, CaseIterable, Sendable { case cachingFlight, databaseLoad, teamCymru }
