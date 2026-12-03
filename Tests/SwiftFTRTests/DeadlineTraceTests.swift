@@ -405,21 +405,24 @@ struct DeadlineTraceTests {
   }
 
   @Test(
-    "A Team Cymru query the deadline cut off names classification; a number already learned is kept",
+    "A Team Cymru query the deadline cut off is reported as a cut; a number already learned is kept",
     arguments: [true, false])
   func cymruQueryCutIsACut(originAnswers: Bool) async throws {
     let fixture = try CymruTXTFixture(answersOrigin: originAnswers, name: .silent)
     defer { fixture.stop() }
     let clock = ManualClock()
-    // Inside the 1.5 s classification budget, so the overall deadline is the one that binds.
-    let deadline = TraceDeadline(
-      instant: clock.now() + 1, clock: DiscoveryClock(now: clock.now, slice: 0.01))
+    let deadline = clock.now() + 1
     let address = fixture.address
+    let expired = OSAllocatedUnfairLock(initialState: false)
+    // Each query's own timeout (60 s, on Dispatch's clock) is far past the deadline, so only the
+    // deadline can end the silent one.
     let lookup = Task {
       try await fixture.bind(MovableClock()) {
         try await TestSeams.$monotonicClock.withValue(clock.now) {
-          try await SwiftFTR.asnAnswers(
-            [address], resolver: CymruDNSResolver(servers: ["127.0.0.1"]), deadline: deadline)
+          try await ASNDeadlineReport.$expired.withValue(expired) {
+            try await CymruDNSResolver(servers: ["127.0.0.1"]).resolve(
+              [address], timeout: 60, deadline: deadline, publish: { _ in })
+          }
         }
       }
     }
@@ -430,14 +433,13 @@ struct DeadlineTraceTests {
         (originAnswers ? fixture.nameQueries.value : fixture.originQueries.value) > 0
       })
     clock.jump(by: 2)
-    let (result, _) = try await measure(within: Self.watchdog) { try await lookup.value }
+    let (answers, _) = try await measure(within: Self.watchdog) { try await lookup.value }
     if originAnswers {
-      #expect(result.answers?[address]?.asn == CymruTXTFixture.asn)
-      #expect(result.answers?[address]?.name == "")
+      #expect(answers[address]?.asn == CymruTXTFixture.asn && answers[address]?.name == "")
     } else {
-      #expect(result.answers?[address] == nil)
+      #expect(answers[address] == nil)
     }
-    #expect(result.cut)
+    #expect(expired.withLock { $0 })
   }
 
   @Test("A database lookup that completes with a miss is not a cut, whatever the clock says after")
