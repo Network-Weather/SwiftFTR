@@ -550,8 +550,9 @@ struct EventBasedSTUNTests {
                   budget: budget, requirePublic: false)
               }
             }
+            // A sweep the deadline ended before it began: the deadline's own outcome.
             for deadline in [monotonicNow() - 1, -TimeInterval.infinity, .nan] {
-              await #expect(throws: STUNError.self, "deadline \(deadline)") {
+              await #expect(throws: PublicIPDiscoveryTimeout.self, "deadline \(deadline)") {
                 try await stunGetPublicIPWithFallback(
                   family: AF_INET, timeout: 1, deadline: deadline)
               }

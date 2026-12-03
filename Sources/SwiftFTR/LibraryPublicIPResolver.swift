@@ -21,10 +21,25 @@ struct LibraryPublicIPResolver: PublicIPResolver {
   let enableLogging: Bool
 
   func publicIP(for request: PublicIPRequest) async throws -> PublicIPObservation? {
-    try await publicIPDiscovery(
+    // The deadline clock is read before the time left, so a pause between them shortens the
+    // budget rather than lengthening it.
+    let start = DiscoveryClock.current.now()
+    return try await publicIPDiscovery(
       family: request.family, stunTimeout: stunTimeout, interface: request.interface,
       sourceIP: request.sourceIP, enableLogging: enableLogging,
-      budget: secondsUntil(request.deadline), requirePublic: true)
+      until: start + secondsUntil(request.deadline), requirePublic: true)
+  }
+
+  /// ``publicIP(for:)`` ended at `deadline`, an instant on `DiscoveryClock.current`, rather than
+  /// at `request.deadline`: the tracer's path, which passes its instant down unchanged instead of
+  /// converting it to seconds and back.
+  func publicIP(for request: PublicIPRequest, until deadline: TimeInterval) async throws
+    -> PublicIPObservation?
+  {
+    try await publicIPDiscovery(
+      family: request.family, stunTimeout: stunTimeout, interface: request.interface,
+      sourceIP: request.sourceIP, enableLogging: enableLogging, until: deadline,
+      requirePublic: true)
   }
 }
 
@@ -58,6 +73,30 @@ func publicIPDiscovery(
   budget: TimeInterval,
   requirePublic: Bool
 ) async throws -> PublicIPObservation? {
+  let deadline: TimeInterval?
+  // `!(budget > 0)` also refuses NaN: a deadline already passed.
+  if !(budget > 0) {
+    deadline = -.infinity
+  } else {
+    deadline = budget.isFinite && budget < 1e9 ? DiscoveryClock.current.now() + budget : nil
+  }
+  return try await publicIPDiscovery(
+    family: family, stunTimeout: stunTimeout, interface: interface, sourceIP: sourceIP,
+    enableLogging: enableLogging, until: deadline, requirePublic: requirePublic)
+}
+
+/// ``publicIPDiscovery(family:stunTimeout:interface:sourceIP:enableLogging:budget:requirePublic:)``
+/// ended at `deadline`, an instant on `DiscoveryClock.current` (`nil`: none). One that has passed
+/// ends discovery before it starts.
+func publicIPDiscovery(
+  family: IPAddressFamily,
+  stunTimeout: TimeInterval,
+  interface: String?,
+  sourceIP: String?,
+  enableLogging: Bool,
+  until deadline: TimeInterval?,
+  requirePublic: Bool
+) async throws -> PublicIPObservation? {
   try Task.checkCancellation()
   // A zone that names no interface (`::1%`, `fe80::1%nope`) would bind with no scope at all.
   if let sourceIP,
@@ -69,11 +108,8 @@ func publicIPDiscovery(
     }
     return nil
   }
-  // `!(budget > 0)` also refuses NaN.
-  guard budget > 0 else { throw PublicIPDiscoveryTimeout() }
-  let bounded = budget.isFinite && budget < 1e9
   let clock = DiscoveryClock.current
-  let deadline = bounded ? clock.now() + budget : nil
+  if clock.hasPassed(deadline) { throw PublicIPDiscoveryTimeout() }
 
   guard let substitute = TestSeams.discoverPublicIP else {
     let outcome: Result<STUNPublicIP, Error>
@@ -86,14 +122,13 @@ func publicIPDiscovery(
     } catch {
       outcome = .failure(error)
     }
-    let found = try publicIPDiscoveryOutcome(
-      outcome, now: clock.now(), deadline: deadline ?? .infinity, cancelled: Task.isCancelled)
+    let found = try publicIPDiscoveryOutcome(outcome, cancelled: Task.isCancelled)
     return PublicIPObservation(address: found.ip, family: family, source: .stun)
   }
 
   let request = PublicIPRequest(
     family: family, interface: interface, sourceIP: sourceIP,
-    deadline: bounded ? .now + .seconds(budget) : .now + .seconds(1e9))
+    deadline: .now + .seconds(deadline.map { max(0, min($0 - clock.now(), 1e9)) } ?? 1e9))
   let discover: @Sendable () async throws -> PublicIPObservation = {
     let found = try await substitute(request)
     return PublicIPObservation(address: found.ip, family: family, source: .stun)
@@ -114,7 +149,6 @@ func publicIPDiscovery(
     } catch {
       first = .failure(error)
     }
-    return try publicIPDiscoveryOutcome(
-      first, now: clock.now(), deadline: deadline, cancelled: Task.isCancelled)
+    return try publicIPDiscoveryOutcome(first, cancelled: Task.isCancelled)
   }
 }

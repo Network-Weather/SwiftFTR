@@ -84,6 +84,17 @@ public struct ClassifiedTrace: Sendable, Codable {
   public let destinationASN: Int?
   public let destinationASName: String?
   public let hops: [ClassifiedHop]
+  /// The phase that was still waiting when the trace's overall deadline
+  /// (``SwiftFTRConfig/overallTimeout``) passed, or `nil` when no phase was cut short. The hops are
+  /// complete either way; what that phase and the phases after it would have added (hostnames,
+  /// the public address, ASN data) is missing unless it was already known. A reader from before
+  /// 0.19 ignores this field.
+  ///
+  /// The phase is decided on the monotonic clock as each wait is armed and as each question is
+  /// admitted. A process suspended across the deadline (a system sleep, a debugger stop) resumes
+  /// with the deadline already passed, and the cut is then attributed to the first phase that
+  /// observes it, which may not be the phase that was running when the deadline came.
+  public let deadlineExceededPhase: TracePhase?
 
   public init(
     destinationHost: String,
@@ -118,6 +129,29 @@ public struct ClassifiedTrace: Sendable, Codable {
     destinationASName: String? = nil,
     hops: [ClassifiedHop]
   ) {
+    self.init(
+      destinationHost: destinationHost, destinationIP: destinationIP,
+      destinationHostname: destinationHostname, publicIP: publicIP, publicIPSource: publicIPSource,
+      publicHostname: publicHostname, clientASN: clientASN, clientASName: clientASName,
+      destinationASN: destinationASN, destinationASName: destinationASName, hops: hops,
+      deadlineExceededPhase: nil)
+  }
+
+  /// Creates a classified trace that names the phase its overall deadline cut short.
+  public init(
+    destinationHost: String,
+    destinationIP: String,
+    destinationHostname: String? = nil,
+    publicIP: String? = nil,
+    publicIPSource: PublicIPObservationSource?,
+    publicHostname: String? = nil,
+    clientASN: Int? = nil,
+    clientASName: String? = nil,
+    destinationASN: Int? = nil,
+    destinationASName: String? = nil,
+    hops: [ClassifiedHop],
+    deadlineExceededPhase: TracePhase?
+  ) {
     self.destinationHost = destinationHost
     self.destinationIP = destinationIP
     self.destinationHostname = destinationHostname
@@ -129,6 +163,7 @@ public struct ClassifiedTrace: Sendable, Codable {
     self.destinationASN = destinationASN
     self.destinationASName = destinationASName
     self.hops = hops
+    self.deadlineExceededPhase = deadlineExceededPhase
   }
 }
 

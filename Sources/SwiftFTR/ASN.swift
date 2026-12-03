@@ -202,10 +202,14 @@ actor _ASNMemoryCache {
         unreserved.append(address)
       }
     }
-    if !unreserved.isEmpty, !DiscoveryClock.current.hasPassed(deadline) {
-      joined.append(
-        startFlight(
-          unreserved, timeout: timeout, using: resolver, scope: scope))
+    if !unreserved.isEmpty {
+      if DiscoveryClock.current.hasPassed(deadline) {
+        ASNDeadlineReport.note()
+      } else {
+        joined.append(
+          startFlight(
+            unreserved, timeout: timeout, using: resolver, scope: scope))
+      }
     }
     return (hits, joined)
   }

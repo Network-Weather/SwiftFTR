@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Receives ASN answers as a lookup learns them. An origin whose AS name is still pending is an
 /// answer with an empty name; a later call can replace it with the named entry.
@@ -30,12 +31,26 @@ protocol PublishingASNResolver: ASNResolver {
   ) async throws -> [String: ASNInfo]
 }
 
+/// Whether the caller's deadline stopped a built-in resolver's work for it: a wait that the
+/// deadline ended, or work not started because the deadline had passed. The tracer binds a flag
+/// around one call and reads it afterwards; it is set only where that happens, never inferred from
+/// what is missing. Shared work runs on its own budget, so its task binds none.
+enum ASNDeadlineReport {
+  @TaskLocal static var expired: OSAllocatedUnfairLock<Bool>?
+
+  /// Records that the caller's deadline stopped something, if a flag is bound.
+  static func note() { expired?.withLock { $0 = true } }
+}
+
 /// The deadline a public `resolve(ipv4Addrs:timeout:)` call takes on entry: `timeout` seconds from
 /// now on the deadline clock. Zero, a negative value or NaN has already passed; infinity never
 /// passes; a huge finite value is as good as infinity.
 func asnDeadline(_ timeout: TimeInterval) -> TimeInterval {
   DiscoveryClock.current.now() + timeout
 }
+
+/// What ended a wait on shared work: the work, the waiter's deadline, or its cancellation.
+enum SharedWaitEnd: Sendable { case ended, deadline, cancelled }
 
 /// Work run once and shared by any number of waiters (a cache flight, a database load).
 ///
@@ -66,13 +81,16 @@ final class SharedASNWork<Value: Sendable>: @unchecked Sendable {
   /// Starts `body` at once. `body` receives the work's own publish function.
   init(_ body: @escaping @Sendable (_ publish: @escaping ASNPublish) async throws -> Value) {
     Task { [self] in
-      let result: Result<Value, Error>
-      do {
-        result = .success(try await body { self.publish($0) })
-      } catch {
-        result = .failure(error)
+      // Runs on its own budget: its cutoffs are not any caller's deadline.
+      await ASNDeadlineReport.$expired.withValue(nil) {
+        let result: Result<Value, Error>
+        do {
+          result = .success(try await body { self.publish($0) })
+        } catch {
+          result = .failure(error)
+        }
+        self.end(result)
       }
-      self.end(result)
     }
   }
 
@@ -104,15 +122,34 @@ final class SharedASNWork<Value: Sendable>: @unchecked Sendable {
     -> Snapshot
   {
     let clock = DiscoveryClock.current
-    if !hasEnded, !clock.hasPassed(deadline) {
-      await withTaskGroup(of: Void.self) { group in
-        group.addTask { await self.waitForEnd(forwardingTo: forward) }
-        if let deadline { group.addTask { await clock.sleep(until: deadline) } }
-        await group.next()
-        group.cancelAll()
+    // Which event ended the wait, recorded by the child that won, as it won.
+    var end = SharedWaitEnd.ended
+    if !hasEnded {
+      if clock.hasPassed(deadline) {
+        end = .deadline
+      } else {
+        end = await withTaskGroup(of: SharedWaitEnd.self) { group in
+          group.addTask {
+            await self.waitForEnd(forwardingTo: forward)
+            return Task.isCancelled ? .cancelled : .ended
+          }
+          if let deadline {
+            group.addTask {
+              await clock.sleep(until: deadline)
+              if Task.isCancelled { return .cancelled }
+              return self.hasEnded ? .ended : .deadline
+            }
+          }
+          let first = await group.next() ?? .ended
+          group.cancelAll()
+          return first
+        }
       }
     }
+    if let afterDecided = TestSeams.afterASNWaitDecided { await afterDecided() }
     let snapshot = lock.withLock { Snapshot(answers: answers, outcome: outcome) }
+    // The deadline won while the work was unfinished: whatever has happened since.
+    if end == .deadline { ASNDeadlineReport.note() }
     forward?(snapshot.answers)
     return snapshot
   }

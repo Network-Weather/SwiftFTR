@@ -78,7 +78,7 @@ struct MultipathWorkerConfigTests {
     "maxHops", "maxWaitMs", "payloadSize", "publicIP", "enableLogging", "noReverseDNS",
     "rdnsCacheTTL", "rdnsCacheSize", "rdnsLookupTimeout", "publicIPDiscoveryTimeout",
     "interface", "sourceIP", "asnResolverStrategy", "preferredFamily", "publicIPResolver",
-    "resolutionTimeout",
+    "resolutionTimeout", "overallTimeout",
   ]
 
   /// A caller configuration with every field away from its default.
@@ -98,7 +98,8 @@ struct MultipathWorkerConfigTests {
     asnResolverStrategy: .dns,
     preferredFamily: .auto,
     publicIPResolver: .disabled,
-    resolutionTimeout: 3.5
+    resolutionTimeout: 3.5,
+    overallTimeout: 17.5
   )
 
   static func fields(of config: SwiftFTRConfig) -> [String: String] {

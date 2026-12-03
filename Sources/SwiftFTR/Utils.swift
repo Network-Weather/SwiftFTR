@@ -815,9 +815,10 @@ let literalLookupExecutor = BlockingIOExecutor(
 /// instant on `clock`.
 ///
 /// Nothing is submitted once the deadline has passed, and the worker checks it again before it
-/// calls `lookup`. When the wait ends, the order of precedence is: the calling task was
-/// cancelled (`CancellationError`); the deadline has passed (`nil`, whatever `lookup` produced,
-/// value or error); `lookup`'s own outcome. A queued lookup is withdrawn when the wait ends
+/// calls `lookup`. The event that ends the wait decides, recorded as it happens: the deadline
+/// (`nil`), or `lookup`'s outcome, value or error, which the worker takes only if `lookup`
+/// returned before the deadline (`nil` otherwise). Nothing read after the wait changes that, except
+/// that the calling task's cancellation comes first (`CancellationError`). A queued lookup is withdrawn when the wait ends
 /// first; one already running finishes in its slot and its outcome is dropped. Read seams and
 /// the clock before calling: `lookup` runs on a worker, which cannot see task-locals.
 func awaitBlockingLookup<T: Sendable>(
@@ -832,7 +833,9 @@ func awaitBlockingLookup<T: Sendable>(
       do {
         return try await pool.run(priority: .userInitiated) { () -> Result<T, Error>? in
           guard !clock.hasPassed(deadline) else { return nil }
-          return Result { try lookup() }
+          let outcome = Result { try lookup() }
+          // Recorded as the lookup returns: in time, or after the deadline.
+          return clock.hasPassed(deadline) ? nil : outcome
         }
       } catch {
         return .failure(error)
@@ -846,7 +849,8 @@ func awaitBlockingLookup<T: Sendable>(
     defer { group.cancelAll() }
     return await group.next() ?? nil
   }
+  if let afterDecided = TestSeams.afterLookupDecided { await afterDecided() }
   try Task.checkCancellation()
-  guard !clock.hasPassed(deadline), let outcome else { return nil }
+  guard let outcome else { return nil }
   return try outcome.get()
 }

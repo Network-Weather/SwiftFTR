@@ -142,6 +142,7 @@ network state changed, call the individual controls instead:
 - ``SwiftFTR/TraceClassifier``
 - ``SwiftFTR/ClassifiedTrace``
 - ``SwiftFTR/ClassifiedHop``
+- ``SwiftFTR/TracePhase``
 - ``SwiftFTR/HopCategory``
 - ``SwiftFTR/VPNContext``
 

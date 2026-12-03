@@ -80,6 +80,10 @@ final class ScriptedPublicIPResolver: PublicIPResolver, @unchecked Sendable {
 @Suite("Public-IP resolver seam")
 struct PublicIPResolverTests {
   static let watchdog: TimeInterval = 20
+  /// A public-IP budget that a test whose resolver must be asked before the budget passes uses:
+  /// a caller's resolver is not invoked once its request's deadline has passed, so the budget
+  /// leaves the trace ample time to reach the question.
+  static let askedBudget: TimeInterval = 8
   static let hostApp = PublicIPObservationSource(rawValue: "host-app")
 
   static func observation(_ address: String, _ family: IPAddressFamily = .v4)
@@ -333,8 +337,9 @@ struct PublicIPResolverTests {
   @Test("A resolver that never returns is abandoned at the deadline and cancelled")
   func neverReturns() async throws {
     let resolver = ScriptedPublicIPResolver(.never)
-    // The resolver never answers, so only the 0.3 s budget can end the question in time.
-    let tracer = Self.tracer(.custom(resolver), budget: 0.3)
+    // The resolver never answers, so only the budget can end the question in time. A resolver is
+    // not invoked once the budget has passed, so the budget leaves the trace ample time to ask.
+    let tracer = Self.tracer(.custom(resolver), budget: Self.askedBudget)
 
     let trace = try await Self.classify(tracer)
 
@@ -352,7 +357,7 @@ struct PublicIPResolverTests {
     defer { gate.open() }
     let resolver = ScriptedPublicIPResolver(
       .ignoringCancellation(gate, Self.observation("9.9.9.9")))
-    let tracer = Self.tracer(.custom(resolver), budget: 0.3)
+    let tracer = Self.tracer(.custom(resolver), budget: Self.askedBudget)
 
     let trace = try await Self.classify(tracer)
     let stillWaiting = resolver.returned.value == 0
@@ -368,7 +373,7 @@ struct PublicIPResolverTests {
   @Test("An answer given once the clock has passed the deadline is refused, woken or not")
   func answerPastDeadlineRefused() async throws {
     let resolver = ScriptedPublicIPResolver(.afterDeadline(Self.observation("9.9.9.9")))
-    let tracer = Self.tracer(.custom(resolver), budget: 0.2)
+    let tracer = Self.tracer(.custom(resolver), budget: Self.askedBudget)
     // No wake-up at all, so the answer is the only event: the commit rule alone must refuse it.
     let neverWake: TestSeams.ArmPublicIPDeadline = { _, _ in {} }
 

@@ -53,7 +53,8 @@ typealias ArmDeadlineWake = (_ wake: @escaping @Sendable () -> Void) -> @Sendabl
 ///
 /// The work runs in a task of its own that this does not wait for, so work that never returns, or
 /// ignores cancellation, cannot hold the caller; it is cancelled once the outcome is committed, and
-/// the wake-up is stopped. A deadline already passed starts no work. A value or error committed
+/// the wake-up is stopped. A deadline already passed starts no work, checked both before the task
+/// is created and in the task, just before the work starts. A value or error committed
 /// once the deadline has passed is expiry, decided under the race's lock. The calling task's
 /// cancellation wins over expiry, but not over a value committed in time.
 ///
@@ -73,6 +74,11 @@ func raceDeadline<Value: Sendable>(
     try await withCheckedThrowingContinuation { continuation in
       race.attach(continuation)
       let task = Task {
+        // Checked again here, as the work is about to start: the task may run after the deadline.
+        guard !Task.isCancelled, !deadline.hasPassed else {
+          race.commit(.wake)
+          return
+        }
         do {
           race.commit(.answer(.success(try await work())))
         } catch {
@@ -90,4 +96,30 @@ func raceDeadline<Value: Sendable>(
   }
   if case .expired = outcome, Task.isCancelled { throw CancellationError() }
   return outcome
+}
+
+/// A phase of a classified trace, as ``ClassifiedTrace/deadlineExceededPhase`` and
+/// ``TracerouteError/deadlineExceeded(phase:)`` name it.
+///
+/// Open: coded as a single string, so a build that meets a phase it does not know (one a later
+/// version adds) keeps it as that string instead of failing to decode the whole trace.
+public struct TracePhase: RawRepresentable, Hashable, Sendable, Codable, CustomStringConvertible {
+  public let rawValue: String
+
+  public init(rawValue: String) {
+    self.rawValue = rawValue
+  }
+
+  public var description: String { rawValue }
+
+  /// Resolving the destination, up to the moment the probes would start.
+  public static let resolution = TracePhase(rawValue: "resolution")
+  /// Reverse DNS for the hop addresses.
+  public static let hopReverseDNS = TracePhase(rawValue: "hopReverseDNS")
+  /// The public-address question.
+  public static let publicIP = TracePhase(rawValue: "publicIP")
+  /// Reverse DNS for the destination and the public address, when they are not hops.
+  public static let endpointReverseDNS = TracePhase(rawValue: "endpointReverseDNS")
+  /// The ASN lookup that classification uses.
+  public static let classification = TracePhase(rawValue: "classification")
 }

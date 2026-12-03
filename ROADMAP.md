@@ -16,9 +16,13 @@ a network that drops mid-operation, a peer that accepts and then goes silent.
   What remains is the findings it left open, each with a disabled or missing test named there.
 - **Sequenced plan**: [docs/BLOCKING-IO.md](docs/BLOCKING-IO.md) orders the work into stages, each one
   pull request, with the gates each must pass.
-- **Known unbounded waits** (#84): `traceClassified` has no overall deadline. An overall
-  deadline whose error names the phase that was running is the requested API; a way to read
-  executor pressure (queued and running operations) is the companion.
+- **Known unbounded waits** (#84): `discoverPaths` has no overall deadline yet (Deadline For
+  Multipath in docs/BLOCKING-IO.md). A way to read executor pressure (queued and running
+  operations) is the companion.
+- **A database load admitted just before a deadline can start just after it**:
+  `LocalASNResolver.database(until:)` decides `mayStart` before it awaits the store, so a busy store
+  can start a cold load a moment after the caller's deadline. The load is shared work and runs on
+  its own budget, so no caller waits on it; deciding admission on the store would close the gap.
 - **An absolute cutoff for the TCP and UDP probe operations**, as `UDPExchange` has. Their connect
   and receive timers are relative and armed after socket setup, on Dispatch's uptime clock, so a
   probe can run past `timeout` by its setup time, and by a system sleep.

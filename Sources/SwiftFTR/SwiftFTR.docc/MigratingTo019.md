@@ -794,3 +794,61 @@ that address to every flow. In 0.18 each flow resolved the name for itself.
 **What to change.** Nothing, unless code relied on flows reaching different addresses of a
 rotating name: run `discoverPaths` once per address instead, passing each as a literal.
 
+## TracerouteError adds deadlineExceeded
+
+**What changed.** ``TracerouteError`` has a new case, ``TracerouteError/deadlineExceeded(phase:)``,
+which ``SwiftFTR/traceClassified(to:vpnContext:resolver:)`` throws when its overall deadline
+(``SwiftFTRConfig/overallTimeout``) passes before its probes start. In 0.19 that is the only
+phase it is thrown with: ``TracePhase/resolution``.
+
+**What a caller sees.** A `switch` over `TracerouteError` without a `default` no longer compiles.
+
+**What to change.** Handle the case:
+
+```swift
+// Before
+switch error {
+case .cancelled: return
+// ... every other case
+}
+
+// After
+switch error {
+case .cancelled: return
+case .deadlineExceeded(let phase): log("ran out of time in \(phase)")
+// ... every other case
+}
+```
+
+## A classified trace has an overall deadline
+
+**What changed.** `traceClassified` takes one deadline when it starts:
+``SwiftFTRConfig/overallTimeout``, or ``SwiftFTRConfig/defaultOverallTimeout`` (the phase budgets
+plus one second, 39.75 s by default). Probing is never cut: past the deadline before the probes
+start, the call throws ``TracerouteError/deadlineExceeded(phase:)``. Afterwards reverse DNS, the
+public-IP question and the ASN lookup each stop waiting at the deadline and keep what they had,
+and ``ClassifiedTrace/deadlineExceededPhase`` names the phase a wait was cut in.
+
+**What a caller sees.**
+
+- A trace whose phases keep to their own budgets is unchanged; `deadlineExceededPhase` is `nil`.
+- An `ASNResolver` you pass that has not answered by the deadline is abandoned, and the phase is
+  ``TracePhase/classification``; 0.18 waited for it however long it took.
+- A trace stalled across the deadline between resolving and probing throws instead of probing late.
+- A cancellation, yours or the tracer's, is reported even when the trace also failed or ran out of
+  time. A reader built against 0.18 ignores `deadlineExceededPhase`.
+
+**What to change.** Nothing, unless your `ASNResolver` can legitimately take longer than the
+default total: set `overallTimeout` to a larger value, or to `.infinity` for no overall limit
+(each phase keeps its own budget). To act on a cut trace, read `deadlineExceededPhase`:
+
+```swift
+// Before
+let trace = try await tracer.traceClassified(to: host)
+
+// After
+let trace = try await tracer.traceClassified(to: host)
+if let phase = trace.deadlineExceededPhase {
+  log("enrichment cut short in \(phase)")
+}
+```

@@ -173,15 +173,33 @@ func secondsUntil(_ instant: ContinuousClock.Instant) -> TimeInterval {
 func askWithinDeadline(_ resolver: any PublicIPResolver, _ request: PublicIPRequest) async throws
   -> PublicIPObservation?
 {
+  guard case .completed(let answer) = try await askWithinDeadlineOutcome(resolver, request) else {
+    return nil
+  }
+  return answer
+}
+
+/// ``askWithinDeadline(_:_:)``, telling an answer in time (`nil` included) from the deadline's
+/// ending the wait, or its having passed before the resolver was invoked.
+func askWithinDeadlineOutcome(_ resolver: any PublicIPResolver, _ request: PublicIPRequest)
+  async throws -> DeadlineOutcome<PublicIPObservation?>
+{
   let deadline = request.deadline
-  // Nothing is started for a caller already cancelled.
+  // Nothing is started for a caller already cancelled, or once the deadline has passed.
   try Task.checkCancellation()
+  if ContinuousClock.now >= deadline { return .expired }
   let race = DeadlineRace<PublicIPObservation?>(hasPassed: { ContinuousClock.now >= deadline })
   let arm = TestSeams.armPublicIPDeadline ?? sleepUntilDeadline
   let outcome = try await withTaskCancellationHandler {
     try await withCheckedThrowingContinuation { continuation in
       race.attach(continuation)
       let ask = Task {
+        // Checked again here, as the resolver is about to be invoked: the task may run after the
+        // deadline, or after the race was decided.
+        guard !Task.isCancelled, ContinuousClock.now < deadline else {
+          race.commit(.wake)
+          return
+        }
         do {
           race.commit(.answer(.success(try await resolver.publicIP(for: request))))
         } catch {
@@ -197,8 +215,7 @@ func askWithinDeadline(_ resolver: any PublicIPResolver, _ request: PublicIPRequ
   } onCancel: {
     race.commit(.cancellation)
   }
-  guard case .completed(let answer) = outcome else { return nil }
-  return answer
+  return outcome
 }
 
 /// The default wake-up for ``askWithinDeadline(_:_:)``: a task sleeping until `deadline`.

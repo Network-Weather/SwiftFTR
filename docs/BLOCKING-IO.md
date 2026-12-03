@@ -147,7 +147,8 @@ The cause is structural. In `trace`, `traceClassified` and the multipath flow, t
 sets, and `withTraceCancellation` then turns everything into `TracerouteError.cancelled`. So the
 fix is not a change of `throw` statements: `TraceHandle` gets a lock-protected, synchronous
 cancel state that records the reason (caller task, or library), and `withTraceCancellation`
-reports from it. Overall Deadline later adds a third reason to the same state.
+reports from it. (Overall Deadline did not need a third reason: a deadline ends one wait, not
+the trace.)
 
 The rule, as `discoverPaths` already has it from Independent Fixes: task cancellation throws
 `CancellationError`; a library-side cancel throws `TracerouteError.cancelled`; when both
@@ -264,9 +265,9 @@ overlap in time; the "After" column is what must have landed first.
 | ~~Event-Based STUN~~ | Library Resolver | ~~The stage below: STUN on the event-based transport, servers tried at once, foreign replies ignored, a cancellable, bounded wait on each server-name lookup, and the rule for which answer is believed (decision 16).~~ Landed in #188, with the first public answer deciding. |
 | ~~Reverse-DNS Lookup~~ | | ~~The `DNSServiceQueryRecord` lookup object with its teardown contract and its tests, including the off-queue deallocate stress test, a check that every daemon connection is closed once its lookup is done (the limiter bounds queries, not descriptors; the lowered-limit experiment is opt-in) and the gated live comparison. Unused until the next row; the two are released together. One recorded deadline decides every outcome: the start makes no query once it has passed, and a reply that arrives after it is a timeout, not an answer; neither waits for the timer's handler to run (found in review of the first attempt, which was taken back out of `main` before release).~~ Landed. |
 | ~~Reverse-DNS Cache~~ | Reverse-DNS Lookup | ~~`RDNSCache` on the new lookup: the concurrency cap, the link-local cap, what is cached, the stall breaker, and `withTraceCancellation` around the multipath flow's reverse-DNS wait.~~ Landed in #185 and #195, with lookups of one address sharing one query, a ten-minute holdoff after a timeout, and one identity and one write rule (David, 2026-11-24). |
-| Resolution Off The Actor | Event-Based STUN, Reverse-DNS Cache | The stage below, as one change: the resolution seam is one closure shared by trace, streaming trace, ping and the probes, so it becomes async for all of them together. If it outgrows the cap, the second pull request is the forward-resolution budget option (decision 7) and `discoverPaths` resolving once. |
+| ~~Resolution Off The Actor~~ | Event-Based STUN, Reverse-DNS Cache | ~~The stage below, as one change: the resolution seam is one closure shared by trace, streaming trace, ping and the probes, so it becomes async for all of them together. If it outgrows the cap, the second pull request is the forward-resolution budget option (decision 7) and `discoverPaths` resolving once.~~ Landed in #197 and #198 (`SwiftFTRConfig.resolutionTimeout`). |
 | ~~Enrichment Lifetimes~~ | Resolver Seam | ~~The ASN lookup's timeout reaches every resolver it passes through (`HybridASNResolver` ignores it today), and a caller leaving a shared ASN database load neither cancels it for others nor leaves the resolver latched as failed. (Remembering a failed public-IP attempt moved to Resolver Seam.)~~ Landed in #191 (which superseded #183): a caller out of time gets every answer already learned (David, 2026-11-24). |
-| Deadline For Traces | Resolution Off The Actor, Enrichment Lifetimes | The deadline clock, the phase bookkeeping and its lock, the `TracerouteError` deadline case (decision 6), the result field naming the phase, and the new configuration option, for `traceClassified`. Measured hops are committed when the receive window completes, so expiry in any later phase can return them. Every phase the default sums has a cap: both reverse-DNS waves, classification, and the scheduling allowance. |
+| ~~Deadline For Traces~~ | Resolution Off The Actor, Enrichment Lifetimes | ~~The deadline clock, the phase bookkeeping, the `TracerouteError` deadline case (decision 6), the result field naming the phase, and the new configuration option, for `traceClassified`.~~ Landed in #199 (the pieces) and #201 (`overallTimeout`, `TracePhase`, `ClassifiedTrace.deadlineExceededPhase`), as the Overall Deadline stage now describes. |
 | Deadline For Multipath | Deadline For Traces | `discoverPaths` and its per-flow pipeline: the phase is reported on the topology, paths from finished batches are returned, and the actor-side publication check still rejects a result from before a network change. |
 | Offline Tripwire | every row above | A test-only check on each real network path that fails an offline test reaching anything but loopback or a fixture the test bound itself (ROADMAP). Tests that deliberately exercise the real transport against a loopback fixture keep doing so. Last, because it touches the paths the other rows rewrite. |
 | Release 0.19.0 | all | Version, changelog section, `MigratingTo019.md` complete, release notes. |
@@ -515,26 +516,35 @@ and lands after the event-based stages and Resolution Off The Actor, so that no 
 the actor past the deadline. The deadline bounds the caller's wait; event-based work is stopped
 at expiry, and a blocking `getaddrinfo` already under way runs on in its slot.
 
-- One absolute deadline on one monotonic clock, the one Dispatch timers use, started on entry to
-  the actor-isolated method.
-- The probe send burst honors it. The burst retries a send under socket pressure for up to its
-  own 250 ms budget, waiting synchronously on the tracer actor (`SendRetry.swift`); it uses the
-  earlier of that budget and the overall deadline, and stops sending when the overall deadline
-  has passed.
-- The default is the sum of the caps of the phases active for this call (skipping disabled
-  reverse DNS, a configured or cached public IP, an embedded ASN database), plus a stated
-  scheduling allowance. So by default it fires only when a phase overran its own cap. A
-  caller-supplied total replaces the default. For `discoverPaths` the sum accounts for its
-  sequential batches of flows.
-- A phase may tighten the deadline and never resets it. At a phase's own cap, enrichment degrades
-  as now. Classification gets its own cap, and when it expires the trace is returned with ASN
-  data missing.
-- Phase changes and the final return read the clock under the same lock as expiry, and commit
-  expiry for the outgoing phase when the deadline has passed, so a late timer cannot blame the
-  next phase or lose to a late result.
-- Hops are never discarded. If the overall deadline passes after the probe window, the measured
-  hops are returned (see Decisions for how). For `discoverPaths`, paths from batches that
-  finished are returned when a later batch expires.
+- One absolute deadline on `DiscoveryClock`, the clock every discovery and resolution deadline
+  is on, which counts system sleep (not Dispatch's uptime clock), taken on entry to the
+  actor-isolated method before its first suspension and never reset.
+- Probing is never cut (decided by the lead under decision 5, 2026-11-27): the deadline is checked
+  once, at the handoff from resolution to socket creation, and throws
+  `TracerouteError.deadlineExceeded(phase: .resolution)` if it has passed. A burst already
+  started, and its `maxWaitMs` window, run as they would without a deadline, so no hop is reported
+  timed out for want of time.
+- The default (`SwiftFTRConfig.defaultOverallTimeout`) is a conservative sum of the
+  configuration's phase budgets: `resolutionTimeout`, the burst's 250 ms retry budget and
+  `maxWaitMs`, both reverse-DNS waves unless `noReverseDNS`, the public-IP question unless the
+  strategy is `.disabled`, the 1.5 s ASN lookup, and a one-second allowance (39.75 s with every
+  default). A cached or configured address and an embedded database do not shrink it: the first is
+  known only after entry, and the second still classifies. A caller-supplied total
+  (`overallTimeout`) replaces it; `.infinity` sets none. For `discoverPaths` the sum will account
+  for its sequential batches of flows.
+- Each wait is either handed the deadline or raced against it, never both, so an answer a phase
+  is entitled to give at the instant cannot lose to a second timer. Handed it: resolution, both
+  reverse-DNS batches (`RDNSCache.batchLookup(_:until:)`), built-in ASN resolvers and the
+  library's public-IP resolver (which gets the instant itself). Raced: a caller's ASN resolver,
+  against the overall deadline only, and a caller's public-IP resolver (`askWithinDeadline`).
+  There is no trace-wide timer and no phase lock: the phase named is decided where its wait ends
+  and carried back as a value.
+- After the deadline no new phase starts work: nothing is sent, submitted or asked, and each later
+  phase keeps only what is known without asking (a configured, seeded or cached address, cached
+  hostnames, ASN data already held). Shared work already admitted runs on under its own budget.
+- Hops are never discarded. If the overall deadline passes after the probes start, the measured
+  hops are returned with `ClassifiedTrace.deadlineExceededPhase` naming the phase cut short. For
+  `discoverPaths`, paths from batches that finished are returned when a later batch expires.
 - Public-IP discovery that was attempted and got no answer is remembered for the rest of the
   call, so the classifier does not start it again.
 - Shared ASN work (a cache flight, a database load, a hybrid's DNS fallback) runs on its own
@@ -614,9 +624,9 @@ otherwise. Decided ones say so.
    which was made to avoid a source break before decision 10 allowed breaks in 0.19.0). A caller
    that catches `TracerouteError` sees the deadline, and an exhaustive switch over it fails to
    compile until it handles the case. Decision 5 makes this error rare: it is thrown only when
-   the deadline passes before the probe window completes. It is one of the allowlisted breaks.
-7. **Forward-resolution budget.** There is no configuration to derive one from today. Decided:
-   a new `SwiftFTRConfig` option for traces, defaulting to 20 seconds (David, 2026-11-22), with
+   the deadline passes before the probes start. It is one of the allowlisted breaks.
+7. **Forward-resolution budget.** Decided: a new `SwiftFTRConfig` option for traces,
+   `resolutionTimeout`, defaulting to 20 seconds (David, 2026-11-22), with
    probes spending from their existing `timeout`. The 20 seconds is a judgement, not a
    measurement: how long the system resolver itself waits has not been measured.
 8. **Stale DNS replies.** Decided: DNS ignores a datagram whose transaction ID does not match and

@@ -112,7 +112,8 @@ extension SwiftFTRConfig {
       asnResolverStrategy: asnResolverStrategy,
       preferredFamily: .v4,
       publicIPResolver: publicIPResolver,
-      resolutionTimeout: resolutionTimeout
+      resolutionTimeout: resolutionTimeout,
+      overallTimeout: overallTimeout
     )
   }
 }

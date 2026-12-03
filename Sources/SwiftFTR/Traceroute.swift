@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 #if canImport(Darwin)
   import Darwin
@@ -167,6 +168,11 @@ public enum TracerouteError: Error, CustomStringConvertible {
   case platformNotSupported(details: String)
   /// Trace was cancelled
   case cancelled
+  /// The overall deadline (``SwiftFTRConfig/overallTimeout``) passed during `phase`. A classified
+  /// trace throws it only with ``TracePhase/resolution``, when the deadline passes before its
+  /// probes start; once they have started it returns its hops and names the phase on
+  /// ``ClassifiedTrace/deadlineExceededPhase`` instead.
+  case deadlineExceeded(phase: TracePhase)
 
   public var description: String {
     switch self {
@@ -192,6 +198,8 @@ public enum TracerouteError: Error, CustomStringConvertible {
       return "Platform not supported: \(details)"
     case .cancelled:
       return "Trace was cancelled"
+    case .deadlineExceeded(let phase):
+      return "Deadline passed during \(phase)"
     }
   }
 }
@@ -355,6 +363,21 @@ public struct SwiftFTRConfig: Sendable {
   /// before they resolve anything. `tcpProbe` and `udpProbe` spend their own `timeout` instead.
   public let resolutionTimeout: TimeInterval
 
+  /// The most a `traceClassified` call spends, in seconds, from when it starts. `nil` (the
+  /// default) uses ``defaultOverallTimeout``; `.infinity` sets no overall limit, leaving each phase
+  /// its own; any other value must be finite and in (0, `Int32.max`], or `traceClassified` throws
+  /// ``TracerouteError/invalidConfiguration(reason:)`` before it starts.
+  ///
+  /// The deadline is checked before the probes start: if it has passed, the call throws
+  /// ``TracerouteError/deadlineExceeded(phase:)`` with ``TracePhase/resolution``. Probing itself
+  /// is never cut short, so its hops and their outcomes are as complete as without a deadline. When
+  /// the deadline passes afterwards, the remaining enrichment (reverse DNS, the public address, ASN
+  /// data) stops waiting, keeps what it already has, and the trace is returned with
+  /// ``ClassifiedTrace/deadlineExceededPhase`` naming the phase that ran out. A caller's own
+  /// `ASNResolver` that has not answered by then is abandoned. The call can end later than the
+  /// deadline by its scheduling, socket teardown and local processing.
+  public let overallTimeout: TimeInterval?
+
   /// Creates a new SwiftFTR configuration.
   ///
   /// - Parameters:
@@ -453,6 +476,38 @@ public struct SwiftFTRConfig: Sendable {
     publicIPResolver: PublicIPResolverStrategy = .library,
     resolutionTimeout: TimeInterval = SwiftFTRConfig.defaultResolutionTimeout
   ) {
+    self.init(
+      maxHops: maxHops, maxWaitMs: maxWaitMs, payloadSize: payloadSize, publicIP: publicIP,
+      enableLogging: enableLogging, noReverseDNS: noReverseDNS, rdnsCacheTTL: rdnsCacheTTL,
+      rdnsCacheSize: rdnsCacheSize, rdnsLookupTimeout: rdnsLookupTimeout,
+      publicIPDiscoveryTimeout: publicIPDiscoveryTimeout, interface: interface,
+      sourceIP: sourceIP, asnResolverStrategy: asnResolverStrategy,
+      preferredFamily: preferredFamily, publicIPResolver: publicIPResolver,
+      resolutionTimeout: resolutionTimeout, overallTimeout: nil)
+  }
+
+  /// Creates a new SwiftFTR configuration: the parameters of the initializer above, plus
+  /// `overallTimeout`, the most a `traceClassified` call spends (default: `nil`, the computed
+  /// ``defaultOverallTimeout``).
+  public init(
+    maxHops: Int = 40,
+    maxWaitMs: Int = 1000,
+    payloadSize: Int = 56,
+    publicIP: String? = nil,
+    enableLogging: Bool = false,
+    noReverseDNS: Bool = false,
+    rdnsCacheTTL: TimeInterval? = nil,
+    rdnsCacheSize: Int? = nil,
+    rdnsLookupTimeout: TimeInterval? = nil,
+    publicIPDiscoveryTimeout: TimeInterval? = nil,
+    interface: String? = nil,
+    sourceIP: String? = nil,
+    asnResolverStrategy: ASNResolverStrategy = .hybrid(.embedded),
+    preferredFamily: PreferredFamily = .auto,
+    publicIPResolver: PublicIPResolverStrategy = .library,
+    resolutionTimeout: TimeInterval = SwiftFTRConfig.defaultResolutionTimeout,
+    overallTimeout: TimeInterval?
+  ) {
     self.maxHops = maxHops
     self.maxWaitMs = maxWaitMs
     self.payloadSize = payloadSize
@@ -469,6 +524,7 @@ public struct SwiftFTRConfig: Sendable {
     self.preferredFamily = preferredFamily
     self.publicIPResolver = publicIPResolver
     self.resolutionTimeout = resolutionTimeout
+    self.overallTimeout = overallTimeout
   }
 }
 
@@ -863,13 +919,29 @@ public actor SwiftFTR {
 
   /// `host` resolved for this tracer's preferred family, waiting at most
   /// ``SwiftFTRConfig/resolutionTimeout`` and no longer than `handle` and the calling task allow.
-  private func resolveTraceDestination(_ host: String, handle: TraceHandle) async throws
-    -> ResolvedHost
-  {
-    let clock = DiscoveryClock.current
-    return try await resolveDestination(
-      host, prefer: config.preferredFamily, until: clock.now() + config.resolutionTimeout,
-      clock: clock, handle: handle)
+  /// With `deadline`, the wait also ends at its instant; when that instant was the earlier cutoff
+  /// (a tie included) and has passed, whatever the lookup gave is
+  /// ``TracerouteError/deadlineExceeded(phase:)`` with ``TracePhase/resolution``.
+  private func resolveTraceDestination(
+    _ host: String, handle: TraceHandle, deadline: TraceDeadline? = nil
+  ) async throws -> ResolvedHost {
+    guard let deadline else {
+      let clock = DiscoveryClock.current
+      return try await resolveDestination(
+        host, prefer: config.preferredFamily, until: clock.now() + config.resolutionTimeout,
+        clock: clock, handle: handle)
+    }
+    let cutoff = deadline.cutoff(cap: config.resolutionTimeout)
+    do {
+      return try await resolveDestination(
+        host, prefer: config.preferredFamily, until: cutoff.instant, clock: deadline.clock,
+        handle: handle)
+    } catch TracerouteError.resolutionFailed(_, let details?)
+      where details == "timed out" && cutoff.overallBinds
+    {
+      // The lookup's wait ended at its cutoff, and the cutoff was this deadline.
+      throw TracerouteError.deadlineExceeded(phase: .resolution)
+    }
   }
 
   // Validate network interface exists and is available
@@ -903,6 +975,25 @@ public actor SwiftFTR {
     flowIdentifier: UInt16? = nil,
     maxHopsOverride: Int? = nil
   ) async throws -> TraceResult {
+    try await performTrace(
+      to: host, resolved: given, handle: handle, flowIdentifier: flowIdentifier,
+      maxHopsOverride: maxHopsOverride, deadline: nil
+    ).trace
+  }
+
+  /// ``performTrace(to:resolved:handle:flowIdentifier:maxHopsOverride:)`` under a classified
+  /// trace's overall `deadline`: resolution ends at it, the probes do not start once it has passed
+  /// (``TracerouteError/deadlineExceeded(phase:)``), and the hop reverse-DNS wave stops waiting at
+  /// it. Probing itself is not touched. Returns ``TracePhase/hopReverseDNS`` as `cut` when the
+  /// deadline ended that wave with an address unanswered.
+  internal func performTrace(
+    to host: String,
+    resolved given: ResolvedHost? = nil,
+    handle: TraceHandle,
+    flowIdentifier: UInt16? = nil,
+    maxHopsOverride: Int? = nil,
+    deadline: TraceDeadline?
+  ) async throws -> (trace: TraceResult, cut: TracePhase?) {
     try config.validateForOperation()
 
     let maxHops = maxHopsOverride ?? config.maxHops
@@ -934,9 +1025,12 @@ public actor SwiftFTR {
     if let given {
       resolved = given
     } else {
-      resolved = try await resolveTraceDestination(host, handle: handle)
+      resolved = try await resolveTraceDestination(host, handle: handle, deadline: deadline)
     }
     try handle.checkCancellation()
+    // The handoff to probing: once the probes start they run their whole window, so none start
+    // after the deadline.
+    if deadline?.hasPassed == true { throw TracerouteError.deadlineExceeded(phase: .resolution) }
     if config.enableLogging {
       let famName = resolved.family == AF_INET6 ? "v6" : "v4"
       print("[SwiftFTR] Resolved \(host) → \(resolved.canonical) (\(famName))")
@@ -978,6 +1072,8 @@ public actor SwiftFTR {
     if config.enableLogging {
       print("[SwiftFTR] Sending \(maxHops) probes...")
     }
+    // Checked again where the burst starts: socket setup may have outlasted the deadline.
+    if deadline?.hasPassed == true { throw TracerouteError.deadlineExceeded(phase: .resolution) }
     let sendRetryDeadline = monotonicNow() + traceBurstSendRetryBudget
     let unsentTTLs = try sendTraceBurst(
       sockfd: fd, resolved: resolved, identifier: identifier, maxHops: maxHops,
@@ -1044,15 +1140,18 @@ public actor SwiftFTR {
     }
 
     var finalHops = Array(hops[0..<(reachedTTL ?? maxHops)]).compactMap { $0 }
+    var cut: TracePhase?
 
     // Perform rDNS lookups if enabled
     if !config.noReverseDNS {
       let ips = finalHops.compactMap { $0.ipAddress }
       // Raced against the handle like every other enrichment phase, so a network change ends the
-      // trace now rather than after the slowest lookup's deadline.
-      let hostnames = try await withTraceCancellation(handle: handle) {
-        await self.rdnsCache.batchLookup(ips)
+      // trace now rather than after the slowest lookup's deadline. The batch holds the overall
+      // deadline itself.
+      let (hostnames, waveCut) = try await withTraceCancellation(handle: handle) {
+        await self.rdnsCache.batchLookup(ips, until: deadline)
       }
+      if waveCut { cut = .hopReverseDNS }
 
       try handle.checkCancellation()
 
@@ -1076,7 +1175,7 @@ public actor SwiftFTR {
       duration: Date().timeIntervalSince(startWall),
       resolvedIP: resolved.canonical
     )
-    return result
+    return (result, cut)
   }
 
   /// Perform a traceroute and enrich results with ASN-based categorization.
@@ -1133,19 +1232,25 @@ public actor SwiftFTR {
     options: TraceOptions
   ) async throws -> ClassifiedTrace {
     try config.validateForOperation()
+    try config.validateOverallTimeout()
     try options.validateForOperation()
 
+    // One instant for the whole call, taken before its first suspension and never reset.
+    let deadline = TraceDeadline.after(config.effectiveOverallTimeout)
     let handle = TraceHandle()
     activeTraces.insert(handle)
     defer { activeTraces.remove(handle) }
 
     do {
       return try await classifiedTrace(
-        to: host, vpnContext: vpnContext, resolver: resolver, options: options, handle: handle)
+        to: host, vpnContext: vpnContext, resolver: resolver, options: options, handle: handle,
+        deadline: deadline)
     } catch {
+      if let beforeCommit = TestSeams.beforeClassifiedCommit { await beforeCommit() }
       // Reported here, on the actor that `cancelActiveTraces()` runs on, so a tracer cancellation
-      // that arrived after the caller's but before this point is the one reported.
-      throw handle.reportedError(for: error)
+      // that arrived after the caller's but before this point is the one reported. A cancellation,
+      // the tracer's or the caller's, outranks any other outcome, the deadline included.
+      throw handle.cancellationError() ?? handle.reportedError(for: error)
     }
   }
 
@@ -1154,7 +1259,8 @@ public actor SwiftFTR {
     vpnContext: VPNContext?,
     resolver: ASNResolver?,
     options: TraceOptions,
-    handle: TraceHandle
+    handle: TraceHandle,
+    deadline: TraceDeadline?
   ) async throws -> ClassifiedTrace {
     try await withTaskCancellationHandler {
       // Validate interface early if specified (before any network operations)
@@ -1170,8 +1276,11 @@ public actor SwiftFTR {
 
       try handle.checkCancellation()
 
-      // Perform base trace using the classified trace's handle
-      let tr = try await performTrace(to: host, handle: handle, maxHopsOverride: options.maxHops)
+      // Perform base trace using the classified trace's handle. `cut` is the first phase whose
+      // wait the overall deadline ended; every later phase still runs on the passed deadline,
+      // starting nothing and keeping what is known without asking.
+      var (tr, cut) = try await performTrace(
+        to: host, handle: handle, maxHopsOverride: options.maxHops, deadline: deadline)
 
       guard let destIP = tr.resolvedIP else {
         throw TracerouteError.resolutionFailed(
@@ -1180,7 +1289,9 @@ public actor SwiftFTR {
 
       // Asked once the probes have returned, for the family they used.
       let family = IPAddressFamily(address: destIP) ?? .v4
-      let observation = try await publicIPObservation(for: family, handle: handle)
+      let (observation, questionCut) = try await publicIPObservation(
+        for: family, handle: handle, deadline: deadline)
+      if questionCut, cut == nil { cut = .publicIP }
       let effectivePublicIP = observation?.address
 
       // Collect IPs for batch operations
@@ -1202,9 +1313,10 @@ public actor SwiftFTR {
         }
         if !ipsNeedingRDNS.isEmpty {
           try handle.checkCancellation()
-          let additionalHostnames = try await withTraceCancellation(handle: handle) {
-            await self.rdnsCache.batchLookup(Array(ipsNeedingRDNS))
+          let (additionalHostnames, waveCut) = try await withTraceCancellation(handle: handle) {
+            await self.rdnsCache.batchLookup(Array(ipsNeedingRDNS), until: deadline)
           }
+          if waveCut, cut == nil { cut = .endpointReverseDNS }
           try handle.checkCancellation()
           hostnameMap = additionalHostnames
         }
@@ -1227,17 +1339,19 @@ public actor SwiftFTR {
 
       // Classify with enhanced data
       let classifier = TraceClassifier()
-      let baseClassified = try await withTraceCancellation(handle: handle) {
-        try await classifier.classify(
-          trace: tr,
-          destinationIP: destIP,
-          resolver: effectiveResolver,
-          timeout: 1.5,
-          publicIP: effectivePublicIP,
-          vpnContext: effectiveVPNContext
-        )
+      let addresses = classifier.asnLookupAddresses(
+        trace: tr, destinationIP: destIP, publicIP: effectivePublicIP)
+      let (asnMap, asnCut) = try await withTraceCancellation(handle: handle) {
+        try await Self.asnAnswers(addresses, resolver: effectiveResolver, deadline: deadline)
       }
+      if asnCut, cut == nil { cut = .classification }
+      let baseClassified = classifier.categorize(
+        trace: tr, destinationIP: destIP, asnMap: asnMap, publicIP: effectivePublicIP,
+        vpnContext: effectiveVPNContext)
 
+      if let beforeCommit = TestSeams.beforeClassifiedCommit { await beforeCommit() }
+      // The final decision, with no suspension after it: a cancellation outranks the deadline's
+      // cut, which outranks nothing here because the result is returned either way.
       try handle.checkCancellation()
 
       // Enhance classified result with hostnames
@@ -1267,11 +1381,46 @@ public actor SwiftFTR {
         clientASName: baseClassified.clientASName,
         destinationASN: baseClassified.destinationASN,
         destinationASName: baseClassified.destinationASName,
-        hops: enhancedHops
+        hops: enhancedHops,
+        deadlineExceededPhase: cut
       )
     } onCancel: {
       handle.cancel(for: .callerTask)
     }
+  }
+
+  /// `resolver`'s ASN answers for `addresses`, the classification phase of a classified trace,
+  /// and whether the overall `deadline` ended the wait with an address unanswered. A failed
+  /// lookup is `nil`, as `classify` makes it.
+  ///
+  /// One authority per wait: a built-in resolver is handed the earlier of its own budget and the
+  /// deadline and returns what it has by then; a caller's own resolver is raced against the
+  /// deadline alone (its `timeout` is still ``SwiftFTRConfig/classificationTimeout``), so one that
+  /// answers late within the overall budget is still used. Past the deadline a caller's resolver
+  /// is not called, and a built-in one starts nothing but returns what it already knows.
+  static func asnAnswers(
+    _ addresses: [String], resolver: ASNResolver, deadline: TraceDeadline?
+  ) async throws -> (answers: [String: ASNInfo]?, cut: Bool) {
+    let timeout = SwiftFTRConfig.classificationTimeout
+    guard let deadline else {
+      return (try? await resolver.resolve(ipv4Addrs: addresses, timeout: timeout), false)
+    }
+    if let builtIn = resolver as? PublishingASNResolver {
+      let cutoff = deadline.cutoff(cap: timeout)
+      // Cut only if the resolver reports that this deadline stopped a wait or a start: a lookup
+      // that completed with a miss, or a record with no name, is not a cut.
+      let expired = OSAllocatedUnfairLock(initialState: false)
+      let answers = try? await ASNDeadlineReport.$expired.withValue(expired) {
+        try await builtIn.resolve(
+          addresses, timeout: timeout, deadline: cutoff.instant, publish: { _ in })
+      }
+      return (answers, cutoff.overallBinds && expired.withLock { $0 })
+    }
+    let outcome = try await raceDeadline(until: deadline) {
+      try? await resolver.resolve(ipv4Addrs: addresses, timeout: timeout)
+    }
+    guard case .completed(let answers) = outcome else { return (nil, !addresses.isEmpty) }
+    return (answers, false)
   }
 
   /// Ping a target host with specified configuration.
@@ -1417,11 +1566,53 @@ public actor SwiftFTR {
     }
   }
 
+  /// ``publicIPObservation(for:handle:)`` under a classified trace's overall `deadline`, and
+  /// whether the deadline ended the question unanswered. The question ends at the earlier of
+  /// ``SwiftFTRConfig/publicIPDiscoveryTimeout`` and the deadline: the library's resolver is
+  /// handed that instant, a caller's resolver is raced against it. Past the deadline nothing is
+  /// asked, and a configured, seeded or cached address is still returned.
+  internal func publicIPObservation(
+    for family: IPAddressFamily, handle: TraceHandle, deadline: TraceDeadline?
+  ) async throws -> (observation: PublicIPObservation?, cut: Bool) {
+    guard let deadline else {
+      return (try await publicIPObservation(for: family, handle: handle), false)
+    }
+    if deadline.hasPassed {
+      // Nothing is asked; with nothing known, a question that would have been asked is cut.
+      let known = configuredPublicIP(for: family) ?? publicIPCache[family]
+      var wouldAsk = known == nil && publicIPRequest(for: family) != nil
+      if case .disabled = config.publicIPResolver { wouldAsk = false }
+      return (known, wouldAsk)
+    }
+    let cutoff = deadline.cutoff(cap: config.publicIPDiscoveryTimeoutForOperation)
+    // The continuous clock is read first, as `DiscoveryClock.sleep(until:)` reads it, so a pause
+    // between the two reads shortens the request's budget and can never lengthen it.
+    let anchor = ContinuousClock.now
+    let remaining = cutoff.instant - deadline.clock.now()
+    let requestDeadline = anchor + .seconds(max(0, min(remaining, 1e9)))
+    let strategy = config.publicIPResolver
+    // Set from the question's own outcome: it ran out of time (``PublicIPDiscoveryTimeout``), as
+    // the library's resolver or the race on a caller's decided. An answer of nothing in time, or
+    // a disabled strategy, is not a cut.
+    let expired = OSAllocatedUnfairLock(initialState: false)
+    let observation = try await effectivePublicIP(for: family, requestDeadline: requestDeadline) {
+      request in
+      let outcome = try await self.ask(
+        strategy, request, handle: handle, libraryDeadline: cutoff.instant)
+      if case .failure(let error) = outcome, error is PublicIPDiscoveryTimeout {
+        expired.withLock { $0 = true }
+      }
+      return try? outcome.get()
+    }
+    return (observation, cutoff.overallBinds && expired.withLock { $0 })
+  }
+
   /// `request` put to `strategy`, inside `handle`'s cancellation. Only a cancellation is thrown;
   /// the resolver's answer, `nil` for ``PublicIPResolverStrategy/disabled``, or its failure (a
   /// caller's resolver that does not answer before the deadline answers `nil`) is returned.
   private nonisolated func ask(
-    _ strategy: PublicIPResolverStrategy, _ request: PublicIPRequest, handle: TraceHandle?
+    _ strategy: PublicIPResolverStrategy, _ request: PublicIPRequest, handle: TraceHandle?,
+    libraryDeadline: TimeInterval? = nil
   ) async throws -> Result<PublicIPObservation?, any Error> {
     // Cancelled already: no resolver is started, not even one whose outcome would be discarded.
     if let reason = handle?.cancellationError() { throw reason }
@@ -1433,10 +1624,21 @@ public actor SwiftFTR {
     case .library:
       let enableLogging = config.enableLogging
       ask = {
-        try await LibraryPublicIPResolver(enableLogging: enableLogging).publicIP(for: request)
+        let library = LibraryPublicIPResolver(enableLogging: enableLogging)
+        guard let libraryDeadline else { return try await library.publicIP(for: request) }
+        return try await library.publicIP(for: request, until: libraryDeadline)
       }
     case .custom(let resolver):
-      ask = { try await askWithinDeadline(resolver, request) }
+      // On a classified trace's deadline path, running out of time is reported as such.
+      let reportsExpiry = libraryDeadline != nil
+      ask = {
+        let outcome = try await askWithinDeadlineOutcome(resolver, request)
+        guard case .completed(let answer) = outcome else {
+          if reportsExpiry { throw PublicIPDiscoveryTimeout() }
+          return nil
+        }
+        return answer
+      }
     }
     return try await withTraceCancellation(handle: handle) {
       do {
@@ -1454,11 +1656,13 @@ public actor SwiftFTR {
   /// and a deadline ``SwiftFTRConfig/publicIPDiscoveryTimeout`` from now. `nil` when the
   /// configured source address cannot be bound for `family`, which is not a request for system
   /// routing: nothing is asked rather than let a resolver send from another address.
-  private func publicIPRequest(for family: IPAddressFamily) -> PublicIPRequest? {
+  private func publicIPRequest(
+    for family: IPAddressFamily, deadline: ContinuousClock.Instant? = nil
+  ) -> PublicIPRequest? {
     if let source = config.sourceIP, IPAddressFamily(address: source) != family { return nil }
     return PublicIPRequest(
       family: family, interface: config.interface, sourceIP: config.sourceIP,
-      deadline: .now + .seconds(config.publicIPDiscoveryTimeoutForOperation))
+      deadline: deadline ?? .now + .seconds(config.publicIPDiscoveryTimeoutForOperation))
   }
 
   /// The configured, seeded or cached observation of `family`, or else `ask`'s answer to a request
@@ -1467,13 +1671,14 @@ public actor SwiftFTR {
   /// returned nor cached; the newer cached value, if any, is returned instead.
   internal func effectivePublicIP(
     for family: IPAddressFamily,
+    requestDeadline: ContinuousClock.Instant? = nil,
     ask: @Sendable (PublicIPRequest) async throws -> PublicIPObservation?
   ) async throws -> PublicIPObservation? {
     if let configured = configuredPublicIP(for: family) { return configured }
     if let cached = publicIPCache[family] { return cached }
 
     let generation = publicIPGenerations[family, default: 0]
-    guard let request = publicIPRequest(for: family) else { return nil }
+    guard let request = publicIPRequest(for: family, deadline: requestDeadline) else { return nil }
     let answer = try await ask(request)
     guard generation == publicIPGenerations[family, default: 0], publicIPCache[family] == nil
     else { return publicIPCache[family] }

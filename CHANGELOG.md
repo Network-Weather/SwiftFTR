@@ -26,9 +26,19 @@ Unreleased
   strategy finds no public IPv4 address in time. An exhaustive `switch` over `PublicIPError`, or
   code that builds `allMethodsFailed`, no longer compiles.
 - **`STUNPublicIP` is no longer public.** No public API returned or took it, in 0.18 either.
+- **`TracerouteError` adds `deadlineExceeded(phase:)`** (decision 6). A classified trace throws it
+  when its overall deadline passes before its probes start. An exhaustive `switch` over
+  `TracerouteError` must handle it; `MigratingTo019.md` has the edit, and
+  `api-breakage-allowlist.txt` lists it.
 
 ### New public API
 
+- **`SwiftFTRConfig.overallTimeout`** (decision 4), on a further initializer: the most a
+  `traceClassified` call spends. `nil` uses `defaultOverallTimeout`, the phase budgets plus one
+  second (39.75 s by default); `.infinity` sets none; zero, negative, NaN or over Int32.max s
+  throws `invalidConfiguration`. **`ClassifiedTrace.deadlineExceededPhase`** names the phase the
+  deadline cut short, as an open, string-coded **`TracePhase`**; it is absent from a complete
+  trace's JSON.
 - **`SwiftFTRConfig.resolutionTimeout`** (default `SwiftFTRConfig.defaultResolutionTimeout`,
   20 s; decision 7): how long `trace`, `traceClassified`, `traceStream`, `ping` and
   `discoverPaths` wait for their destination to resolve. It must be finite and in (0, Int32.max]
@@ -54,6 +64,16 @@ Unreleased
 
 ### Behavior changes
 
+- **A classified trace has an overall deadline** (decisions 4 and 5). Probing is never cut: past
+  the deadline at the handoff it throws `deadlineExceeded(phase: .resolution)`. Afterwards each
+  enrichment wait ends at the deadline, keeps what it had, and `deadlineExceededPhase` names the
+  phase a wait was actually cut in; what is known without asking is still used. With the default
+  total the one change a healthy caller sees: **a caller's own `ASNResolver` that has not answered
+  by the deadline is abandoned** (0.18 waited however long it took). A cancellation now outranks
+  any other outcome of a classified trace. A caller's public-IP resolver is not invoked once its
+  request's deadline has passed. The phase is decided on the monotonic clock as each wait is armed
+  and each question admitted; a process suspended across the deadline (sleep, debugger) resumes
+  with it passed, and the cut goes to the first phase that then observes it.
 - **`discoverPaths` resolves its target once, before its public-IP question,** and every flow
   probes that one address, keeping the caller's name as its destination. A round-robin name could
   give flows different addresses before. A name that does not resolve now fails the run before

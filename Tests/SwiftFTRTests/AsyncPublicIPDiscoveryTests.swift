@@ -392,7 +392,8 @@ struct AsyncPublicIPDiscoveryTests {
         }
       }
     }.0
-    #expect(throws: STUNError.self) { try outcome.get() }
+    // The deadline ended the sweep with its attempts unanswered: its own outcome.
+    #expect(throws: PublicIPDiscoveryTimeout.self) { try outcome.get() }
     #expect(first.releaseTime == nil, "discovery returned only once its first server answered")
   }
 
@@ -426,38 +427,31 @@ struct AsyncPublicIPDiscoveryTests {
         }
       }
     }.0
-    #expect(throws: STUNError.self) { try outcome.get() }
+    // The deadline ended the queued lookup's wait: its own outcome.
+    #expect(throws: PublicIPDiscoveryTimeout.self) { try outcome.get() }
     #expect(released.value == 0, "the lookup waited for the occupant to free its slot")
   }
 
   struct DefiniteFailure: Error {}
 
-  @Test("A failure at or after the deadline is a timeout, whichever timer noticed first")
+  @Test("A discovery's outcome is the event that decided it, however late it is read")
   func discoveryOutcomeIsDeterministic() throws {
     let failed = Result<STUNPublicIP, Error>.failure(DefiniteFailure())
-    // Just before the deadline: the definite failure.
+    // A failure in time stays that failure; only the deadline's own event is a timeout.
     #expect(throws: DefiniteFailure.self) {
-      try publicIPDiscoveryOutcome(failed, now: 9.999, deadline: 10, cancelled: false)
+      try publicIPDiscoveryOutcome(failed, cancelled: false)
     }
-    // At and just after it: the budget ran out, also when the discovery child finished first.
-    for now in [10.0, 10.001] {
-      #expect(throws: PublicIPDiscoveryTimeout.self) {
-        try publicIPDiscoveryOutcome(failed, now: now, deadline: 10, cancelled: false)
-      }
-    }
-    // The timer child's own timeout, before the clock read reaches the deadline, stays a timeout.
     #expect(throws: PublicIPDiscoveryTimeout.self) {
       try publicIPDiscoveryOutcome(
-        Result<STUNPublicIP, Error>.failure(PublicIPDiscoveryTimeout()), now: 9.999, deadline: 10,
-        cancelled: false)
+        Result<STUNPublicIP, Error>.failure(PublicIPDiscoveryTimeout()), cancelled: false)
     }
     // The caller's cancellation comes first.
     #expect(throws: CancellationError.self) {
-      try publicIPDiscoveryOutcome(failed, now: 10.001, deadline: 10, cancelled: true)
+      try publicIPDiscoveryOutcome(failed, cancelled: true)
     }
     // An address that was found is kept.
     let found = try publicIPDiscoveryOutcome(
-      .success(STUNPublicIP(ip: "198.51.100.1")), now: 10.001, deadline: 10, cancelled: false)
+      .success(STUNPublicIP(ip: "198.51.100.1")), cancelled: false)
     #expect(found.ip == "198.51.100.1")
   }
 

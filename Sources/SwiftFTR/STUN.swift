@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 #if canImport(Darwin)
   import Darwin
@@ -284,7 +285,8 @@ internal func stunExchange(
   serverLabel: String,
   timeout: TimeInterval,
   cutoff: TimeInterval? = nil,
-  send: TestSeams.SendDatagram? = nil
+  send: TestSeams.SendDatagram? = nil,
+  cutoffEnded: (@Sendable () -> Void)? = nil
 ) async throws -> STUNPublicIP {
   guard timeout.isFinite, timeout > 0, timeout <= TimeInterval(Int32.max) else {
     close(fd)
@@ -307,7 +309,7 @@ internal func stunExchange(
       adopting: fd, request: request, timeout: timeout, cutoff: cutoff, receiveCapacity: 512,
       accepts: { isSTUNReply($0, to: transactionID) },
       send: send ?? { fd, bytes in Darwin.send(fd, bytes.baseAddress, bytes.count, 0) },
-      configure: connectToServer)
+      cutoffEnded: cutoffEnded, configure: connectToServer)
   } catch let failure as UDPExchangeFailure {
     throw STUNError(failure, serverLabel: serverLabel)
   }
@@ -571,15 +573,26 @@ func lookUpSTUNServer(
   _ server: (host: String, port: UInt16), family: Int32, deadline: TimeInterval?,
   resolve: @escaping TestSeams.ResolveSTUNServer
 ) async throws -> (server: sockaddr_storage, serverLen: socklen_t)? {
+  try await lookUpSTUNServerOutcome(server, family: family, deadline: deadline, resolve: resolve)
+    .endpoint
+}
+
+/// ``lookUpSTUNServer(_:family:deadline:resolve:)``, and whether `deadline` ended the wait: it
+/// was the earlier limit, fixed before the wait, and the wait timed out at it.
+func lookUpSTUNServerOutcome(
+  _ server: (host: String, port: UInt16), family: Int32, deadline: TimeInterval?,
+  resolve: @escaping TestSeams.ResolveSTUNServer
+) async throws -> (endpoint: (server: sockaddr_storage, serverLen: socklen_t)?, expired: Bool) {
   let clock = DiscoveryClock.current
-  let limit = min(
-    deadline ?? .infinity, clock.now() + (TestSeams.stunNameLookupLimit ?? stunNameLookupLimit))
+  let own = clock.now() + (TestSeams.stunNameLookupLimit ?? stunNameLookupLimit)
+  let limit = min(deadline ?? .infinity, own)
   // Raced on the deadline's own clock, not the executor's timer, which is on Dispatch's uptime
   // clock and stands still while the Mac sleeps.
   let found = try await awaitBlockingLookup(until: limit, clock: clock) {
     resolve(server.host, server.port, family)
   }
-  return found ?? nil
+  guard let found else { return (nil, deadline.map { !(own < $0) } ?? false) }
+  return (found, false)
 }
 
 /// One server's attempt in a sweep: its name resolved (a numeric address needs no lookup), then
@@ -607,8 +620,9 @@ private func stunAttempt(
     if let literal = literalSTUNEndpoint(host: server.host, port: server.port, family: family) {
       endpoint = literal
     } else {
-      let resolved = try await lookUpSTUNServer(
+      let (resolved, expired) = try await lookUpSTUNServerOutcome(
         server, family: family, deadline: deadline, resolve: resolve)
+      if expired { throw PublicIPDiscoveryTimeout() }
       guard let resolved else {
         throw STUNError.resolveFailed(
           errno: 0, details: "Failed to resolve STUN server '\(label)' (\(famName))")
@@ -617,12 +631,21 @@ private func stunAttempt(
     }
     if enableLogging { print("[STUN] Trying \(label) (\(famName))...") }
     // The deadline goes to the exchange as an instant, so its setup cannot push it later.
-    guard !DiscoveryClock.current.hasPassed(deadline), let fd = socket.take() else {
-      throw STUNError.recvTimeout
+    let clock = DiscoveryClock.current
+    // Not sent because the deadline had passed.
+    if clock.hasPassed(deadline) { throw PublicIPDiscoveryTimeout() }
+    guard let fd = socket.take() else { throw STUNError.recvTimeout }
+    // Recorded by the exchange as it ends: the deadline, not its own `timeout`, ended it.
+    let cutOff = OSAllocatedUnfairLock(initialState: false)
+    let found: STUNPublicIP
+    do {
+      found = try await stunExchange(
+        fd: fd, family: family, server: endpoint.server, serverLen: endpoint.serverLen,
+        serverLabel: label, timeout: timeout, cutoff: deadline, send: send,
+        cutoffEnded: { cutOff.withLock { $0 = true } })
+    } catch  where cutOff.withLock({ $0 }) {
+      throw PublicIPDiscoveryTimeout()
     }
-    let found = try await stunExchange(
-      fd: fd, family: family, server: endpoint.server, serverLen: endpoint.serverLen,
-      serverLabel: label, timeout: timeout, cutoff: deadline, send: send)
     if enableLogging { print("[STUN] Success from \(label) (\(famName)) -> \(found.ip)") }
     return .success(found)
   } catch {
@@ -665,7 +688,7 @@ private func admitSweep(
   if first == .admitted, !Task.isCancelled { return }
   if first == .admitted { await admission.signal() }
   try Task.checkCancellation()
-  throw STUNError.recvTimeout
+  throw first == .deadline ? PublicIPDiscoveryTimeout() : STUNError.recvTimeout
 }
 
 /// Discovers the public IP of `family` by asking every STUN server at the same time.
@@ -718,7 +741,7 @@ internal func stunGetPublicIPWithFallback(
   // the wait ends at the deadline or with the caller's cancellation.
   try Task.checkCancellation()
   let clock = DiscoveryClock.current
-  if clock.hasPassed(deadline) { throw STUNError.recvTimeout }
+  if clock.hasPassed(deadline) { throw PublicIPDiscoveryTimeout() }
   let admission = (TestSeams.blockingIOExecutor ?? blockingIOExecutor).stunSweepAdmission
   try await admitSweep(admission, deadline: deadline, clock: clock)
   defer { Task { await admission.signal() } }
@@ -729,7 +752,7 @@ internal func stunGetPublicIPWithFallback(
   }
   // On the way out, close what no attempt took.
   defer { for socket in sockets { socket.take().map { _ = close($0) } } }
-  if clock.hasPassed(deadline) { throw STUNError.recvTimeout }
+  if clock.hasPassed(deadline) { throw PublicIPDiscoveryTimeout() }
   // Read on the async side, where the task-local seams are visible.
   let send = TestSeams.sendSTUNRequest
   let resolve = TestSeams.resolveSTUNServer ?? resolveSTUNServer
@@ -775,6 +798,10 @@ internal func stunGetPublicIPWithFallback(
   }
   try Task.checkCancellation()
   if let first { return first }
+  // The deadline ended an attempt that was still unanswered: the sweep ran out of time.
+  if failures.contains(where: { $0 is PublicIPDiscoveryTimeout }) {
+    throw PublicIPDiscoveryTimeout()
+  }
   throw failures.last(where: { $0 != nil }).flatMap { $0 } ?? STUNError.recvTimeout
 }
 
@@ -805,25 +832,16 @@ struct PublicIPDiscoveryTimeout: Error, CustomStringConvertible {
   var description: String { "no STUN answer before the discovery deadline" }
 }
 
-/// The outcome of a budgeted public-IP discovery whose first finished child gave `result`,
-/// decided at `now` against `deadline`.
+/// The outcome of a budgeted public-IP discovery whose deciding event gave `result`.
 ///
-/// Cancellation of the calling task comes first. Then a failure once `deadline` has passed is
-/// reported as ``PublicIPDiscoveryTimeout``, whichever timer noticed first, so a discovery that ran
-/// out of time is always told apart from one that got definite failures in time. An address
-/// that was found is returned.
-func publicIPDiscoveryOutcome<Found>(
-  _ result: Result<Found, Error>, now: TimeInterval, deadline: TimeInterval,
-  cancelled: Bool
-) throws -> Found {
+/// Cancellation of the calling task comes first. Otherwise `result` stands as the event that ended
+/// the discovery recorded it: ``PublicIPDiscoveryTimeout`` where the deadline ended it, the
+/// failure itself where every attempt failed in time, however late this runs.
+func publicIPDiscoveryOutcome<Found>(_ result: Result<Found, Error>, cancelled: Bool) throws
+  -> Found
+{
   if cancelled { throw CancellationError() }
-  switch result {
-  case .success(let address):
-    return address
-  case .failure(let error):
-    if now >= deadline { throw PublicIPDiscoveryTimeout() }
-    throw error
-  }
+  return try result.get()
 }
 
 /// Discovers both v4 and v6 public IPs in parallel via STUN. Returns whatever

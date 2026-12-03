@@ -8,3 +8,4 @@ API breakage: enumelement PublicIPError.discoveryDisabled has been added as a ne
 API breakage: enumelement PublicIPError.noAddress has been added as a new enum case
 API breakage: enumelement PublicIPError.allMethodsFailed has been removed
 API breakage: struct STUNPublicIP has been removed
+API breakage: enumelement TracerouteError.deadlineExceeded has been added as a new enum case
